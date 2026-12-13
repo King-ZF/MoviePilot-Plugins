@@ -1,16 +1,11 @@
-# MoviePilot-Plugins — ZACKLZ 插件仓库
+# MoviePilot-Plugins
 
 [![MoviePilot](https://img.shields.io/badge/MoviePilot-v3%20%7C%20v2-6366f1)](https://github.com/jxxghp/MoviePilot)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-> **一个仓库统一管理 ZACKLZ 开发与维护的全部 MoviePilot 插件。**  
-> 在 MoviePilot 添加一次本仓库地址即可获取现有与未来新增的全部插件，无需重复添加新项目地址。
+## 添加到 MoviePilot 插件市场
 
----
-
-## 一键添加到 MoviePilot 插件市场
-
-在 MoviePilot **「设定 → 插件市场」** 中添加以下仓库地址即可（后续新增插件直接刷新市场可见）：
+在 MoviePilot **「设定 → 插件市场」** 中添加仓库地址：
 
 ```text
 https://github.com/ZACKLZ/MoviePilot-Plugins/
@@ -22,11 +17,11 @@ https://github.com/ZACKLZ/MoviePilot-Plugins/
 
 | 图标 | 插件名称 | 插件 ID | 当前版本 | 核心能力 | 详细文档 |
 |---|---|---|---|---|---|
-| <img src="icons/CloudAdultStrm.png" width="40" height="40" alt="CloudAdultStrm" /> | **115成人STRM管家** | `CloudAdultStrm` | `v2.1.5` | 免 FUSE 纯 WebDAV 云端清洗转移 + 空目录清理、Emby/Jellyfin 删片 4 重护栏联动清 115、AVdb LTX 破解洗版（智能退避接力 + 事件验收先立后破）、三端一致性巡检、独立渠道定向通知 | [查看完整文档 →](plugins.v2/cloudadultstrm/README.md) |
+| <img src="icons/CloudAdultStrm.png" width="40" height="40" alt="CloudAdultStrm" /> | **115成人STRM管家** | `CloudAdultStrm` | `v2.1.6` | 免 FUSE 纯 WebDAV 云端清洗转移 + 空目录清理、Emby/Jellyfin 删片 4 重护栏联动清 115、AVdb LTX 破解洗版（智能退避接力 + 事件验收先立后破）、三端一致性巡检、独立渠道定向通知 | [查看完整文档 →](plugins.v2/cloudadultstrm/README.md) |
 
 ---
 
-## 核心代表插件：`CloudAdultStrm`（115 成人 STRM 自动化管家）
+## CloudAdultStrm 简介
 
 > 完整配置指南、避坑清单与 AI Agent 架构速览请见 👉 **[plugins.v2/cloudadultstrm/README.md](plugins.v2/cloudadultstrm/README.md)**
 
@@ -53,7 +48,7 @@ flowchart LR
 
 ---
 
-## 仓库目录结构（多插件标准布局）
+## 目录结构
 
 ```text
 MoviePilot-Plugins/
