@@ -1392,7 +1392,7 @@ class TestPluginV217Dashboard(unittest.TestCase):
             # Panel 1: Emby 删片清 115
             del_title_texts = _collect_texts(panels[0]["content"][0])
             self.assertIn("Emby 删片清 115", del_title_texts)
-            self.assertIn("共 5 条", del_title_texts)
+            self.assertNotIn("共 5 条", del_title_texts)
             self.assertIn("已删云端 2", del_title_texts)
             self.assertIn("清残留 1", del_title_texts)
             self.assertIn("跳过 2", del_title_texts)
@@ -1413,11 +1413,12 @@ class TestPluginV217Dashboard(unittest.TestCase):
             # Panel 2: 云端清洗转移
             org_title_texts = _collect_texts(panels[1]["content"][0])
             self.assertIn("云端清洗转移", org_title_texts)
-            self.assertIn("正式", org_title_texts)
+            self.assertNotIn("正式", org_title_texts)
             self.assertIn("已转移 1", org_title_texts)
             self.assertNotIn("清杂 1", org_title_texts)
             self.assertNotIn("清空目录 1", org_title_texts)
             org_body_texts = _collect_texts(panels[1]["content"][1])
+            self.assertIn("2026-12-14", org_body_texts)
             self.assertIn("SSIS-001.mp4", org_body_texts)
             self.assertNotIn("/115open/media/9KG/9KG_input/JP/SSIS-001.mp4", org_body_texts)
 
@@ -1425,6 +1426,8 @@ class TestPluginV217Dashboard(unittest.TestCase):
             ltx_title_texts = _collect_texts(panels[2]["content"][0])
             self.assertIn("LTX 破解洗版", ltx_title_texts)
             self.assertIn("已完成 1", ltx_title_texts)
+            self.assertNotIn("待推 0", ltx_title_texts)
+            self.assertNotIn("已推送 0", ltx_title_texts)
 
             # Empty state still works cleanly
             plugin.get_data = lambda k: None
@@ -1589,17 +1592,133 @@ class TestPluginV217Dashboard(unittest.TestCase):
         self.assertIn("已转移 1", title_texts)
         self.assertIn("滞留撞名 1", title_texts)
 
-        tbody_rows = panel["content"][1]["content"][0]["content"][1]["content"]
+        tbody_rows = panel["content"][1]["content"][0]["content"][0]["content"][1]["content"][0]["content"][1]["content"]
         self.assertEqual(len(tbody_rows), 2)
         row0_texts = _collect_texts(tbody_rows[0])
         row1_texts = _collect_texts(tbody_rows[1])
         self.assertIn("已清洗转移", row0_texts)
+        self.assertIn("15:32", row0_texts)
         self.assertIn("JUR-390-LTX.mp4", row0_texts)
         self.assertIn("顺带清杂 1 项 · 清空目录 1 个", row0_texts)
         self.assertIn("目标已存在", row1_texts)
         self.assertIn("PRED-905-LTX.mp4", row1_texts)
         self.assertTrue(any("已连续跳过 3 次" in t for t in row1_texts))
         self.assertNotIn("清理残留空文件夹", " ".join(row0_texts + row1_texts))
+
+    def test_v219_unified_clean_chips_and_daily_nested_panels(self):
+        from cloudadultstrm.ltx_upgrader import LtxUpgradeStore
+
+        def _collect_texts(node):
+            out = []
+            if isinstance(node, dict):
+                if node.get("text"):
+                    out.append(str(node["text"]))
+                for child in node.get("content") or []:
+                    out.extend(_collect_texts(child))
+            elif isinstance(node, list):
+                for item in node:
+                    out.extend(_collect_texts(item))
+            return out
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = CloudAdultStrm()
+            plugin.init_plugin({"enabled": True, "delete_dry_run": False})
+            store = LtxUpgradeStore(Path(tmp) / "ltx.db")
+            # Day 14 COMPLETED, Day 12 COMPLETED + SUBMITTED (using completed_at / submitted_at)
+            store.upsert(
+                code="JUR-390", zone_name="JP:JP", reason="censored",
+                status="COMPLETED", old_library_path="/tmp/JUR-390.strm",
+                completed_at="2026-12-14 15:36:14", detail="新版已入库",
+            )
+            store.upsert(
+                code="SONE-500", zone_name="JP:JP", reason="old_crack",
+                status="COMPLETED", old_library_path="/tmp/SONE-500.strm",
+                completed_at="2026-12-12 09:20:00", detail="老破解已替换",
+            )
+            store.upsert(
+                code="MIDA-111", zone_name="JP:JP", reason="censored",
+                status="SUBMITTED", old_library_path="/tmp/MIDA-111.strm",
+                submitted_at="2026-12-12 08:15:00", detail="等待离线",
+            )
+            plugin._ltx_store = store
+
+            data_map = {
+                "delete_audit": [
+                    {
+                        "time": "2026-12-14 02:24:14", "status": "DELETE_OK", "zone": "JP:JP",
+                        "library_path": "/lib/JP/SGKI/SGKI-108 女优 2026/SGKI-108.strm",
+                        "cloud_path": "/115open/media/9KG/9KG_input/JP/SGKI-108.mp4",
+                        "cloud_size": 4 * (1024 ** 3),
+                    },
+                    {
+                        "time": "2026-12-13 11:05:00", "status": "SKIP_NO_INDEX", "zone": "JP:JP",
+                        "library_path": "/lib/JP/JUR/JUR-205/JUR-205.strm",
+                    },
+                ],
+                "organize_audit": [
+                    {
+                        "time": "2026-12-14 16:10:08", "action": "MOVE_OK", "zone": "JP:JP",
+                        "src": "/115open/云下载/9KG/JP/PBD-533-LTX/PBD-533-LTX.mp4",
+                        "dest": "/115open/media/9KG/9KG_input/JP/PBD-533-LTX.mp4",
+                        "detail": "顺带清空目录 1 个",
+                    },
+                    {
+                        "time": "2026-12-13 08:00:02", "action": "MOVE_OK", "zone": "JP:JP",
+                        "src": "/115open/云下载/9KG/JP/ABF-406-UC/ABF-406-UC.mp4",
+                        "dest": "/115open/media/9KG/9KG_input/JP/ABF-406-UC.mp4",
+                        "detail": "",
+                    },
+                ],
+                "last_organize_summary": {"time": "2026-12-14 16:10:18", "dry_run": False, "moved": 1, "exists": 0},
+                "last_ltx_summary": {"time": "2026-12-14 15:36:14", "dry_run": False},
+            }
+            plugin.get_data = lambda k: data_map.get(k)
+
+            page = plugin.get_page()
+            panels = page[0]["content"][0]["content"][0]["content"]
+            self.assertEqual(len(panels), 3)
+
+            # 1) Normal mode: NO "正式", NO "共 N 条", NO "= 0" chips across all 3 outer titles
+            all_outer_titles = _collect_texts([p["content"][0] for p in panels])
+            self.assertNotIn("正式", all_outer_titles)
+            self.assertNotIn("演练", all_outer_titles)
+            self.assertFalse(any(t.startswith("共 ") for t in all_outer_titles))
+            self.assertFalse(any(t.endswith(" 0") for t in all_outer_titles))
+
+            # 2) All 3 panels contain nested daily VExpansionPanels ordered descending
+            for p_idx, expected_days in [(0, ["2026-12-14", "2026-12-13"]), (1, ["2026-12-14", "2026-12-13"]), (2, ["2026-12-14", "2026-12-12"])]:
+                inner = panels[p_idx]["content"][1]["content"][0]
+                self.assertEqual(inner["component"], "VExpansionPanels")
+                self.assertTrue(inner["props"].get("multiple"))
+                self.assertNotIn("modelValue", inner["props"])
+                day_panels = inner["content"]
+                self.assertEqual([_collect_texts(dp["content"][0])[0] for dp in day_panels], expected_days)
+
+            # Check per-day chips and HH:MM row timestamp inside Day 2026-12-14 of Panel 1 & Panel 3
+            del_day0_texts = _collect_texts(panels[0]["content"][1]["content"][0]["content"][0])
+            self.assertIn("已删云端 1", del_day0_texts)
+            self.assertIn("02:24", del_day0_texts)
+            self.assertNotIn("12-14 02:24", del_day0_texts)
+
+            ltx_day1_texts = _collect_texts(panels[2]["content"][1]["content"][0]["content"][1])
+            self.assertIn("已完成 1", ltx_day1_texts)
+            self.assertIn("已推送 1", ltx_day1_texts)
+            self.assertIn("09:20", ltx_day1_texts)
+            self.assertIn("SONE-500", ltx_day1_texts)
+
+            # 3) Numeric epoch fallback works for LTX timestamps too
+            day_s, hm_s, _ = plugin._extract_date_and_hm(1797236004.9)
+            self.assertTrue(day_s.startswith("2026-"))
+            self.assertNotEqual(hm_s, "-")
+
+            # 4) Dry-run mode DOES display "演练" badge when active
+            plugin._delete_dry_run = True
+            data_map["last_organize_summary"]["dry_run"] = True
+            data_map["last_ltx_summary"]["dry_run"] = True
+            dry_page = plugin.get_page()
+            dry_panels = dry_page[0]["content"][0]["content"][0]["content"]
+            for dp in dry_panels:
+                self.assertIn("演练", _collect_texts(dp["content"][0]))
 
 
 if __name__ == "__main__":

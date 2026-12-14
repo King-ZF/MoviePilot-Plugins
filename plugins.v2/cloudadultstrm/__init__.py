@@ -53,6 +53,7 @@ from .sanitizer import DEFAULT_EXTRA_JUNK_KEYWORDS, parse_code
 from .webdav import WebDAVClient
 
 MAX_AUDIT_ITEMS = 80
+MAX_DAILY_GROUPS = 14
 NOTIFY_DIVIDER = "━━━━━━━━━━━━━━"
 
 
@@ -62,7 +63,7 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端清洗转移、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
     plugin_icon = "https://raw.githubusercontent.com/ZACKLZ/MoviePilot-Plugins/main/icons/CloudAdultStrm.png?v=2"
-    plugin_version = "2.1.8"
+    plugin_version = "2.1.9"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -1727,12 +1728,36 @@ class CloudAdultStrm(_PluginBase):
         }
 
     @staticmethod
-    def _short_time(ts: Any) -> str:
-        """Format YYYY-MM-DD HH:MM:SS into compact MM-DD HH:MM for table display."""
-        s = str(ts or "").strip()
-        if len(s) >= 16 and s[4] == "-" and s[7] == "-":
-            return s[5:16]
-        return s or "-"
+    def _extract_date_and_hm(ts: Any) -> Tuple[str, str, str]:
+        """Parse string or epoch timestamp into (YYYY-MM-DD, HH:MM, full_str)."""
+        if isinstance(ts, (int, float)) and ts > 0:
+            s = datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            s = str(ts or "").strip()
+            if s and s.replace(".", "", 1).isdigit():
+                try:
+                    val = float(s)
+                    if val > 0:
+                        s = datetime.fromtimestamp(val).strftime("%Y-%m-%d %H:%M:%S")
+                except (ValueError, OSError, OverflowError):
+                    pass
+        if len(s) >= 10 and s[4] == "-" and s[7] == "-":
+            day = s[:10]
+            hm = s[11:16] if len(s) >= 16 and s[10] in (" ", "T") and s[13] == ":" else "-"
+            return day, hm, s
+        return "未知日期", "-", s
+
+    @staticmethod
+    def _ltx_record_time(rec: dict) -> Any:
+        return rec.get("completed_at") or rec.get("submitted_at") or rec.get("updated_at") or ""
+
+    @classmethod
+    def _short_time(cls, ts: Any) -> str:
+        """Format YYYY-MM-DD HH:MM:SS or epoch into compact MM-DD HH:MM for title display."""
+        day, hm, full = cls._extract_date_and_hm(ts)
+        if day != "未知日期":
+            return f"{day[5:]} {hm}" if hm != "-" else day[5:]
+        return full or "-"
 
     @staticmethod
     def _format_size_bytes(size_bytes: Any) -> str:
@@ -1885,6 +1910,29 @@ class CloudAdultStrm(_PluginBase):
         }
 
     @staticmethod
+    def _status_chip_td(text: str, color: str = "default") -> dict:
+        return {
+            "component": "td",
+            "props": {"class": "text-no-wrap"},
+            "content": [
+                {
+                    "component": "VChip",
+                    "props": {"size": "small", "color": color, "variant": "tonal"},
+                    "text": text,
+                }
+            ],
+        }
+
+    @classmethod
+    def _build_time_td(cls, ts: Any) -> dict:
+        _, hm, full = cls._extract_date_and_hm(ts)
+        return {
+            "component": "td",
+            "props": {"class": "text-no-wrap text-caption", "title": full},
+            "text": hm,
+        }
+
+    @staticmethod
     def _build_main_note_cell(primary: str, sub_note: str = "", tooltip: str = "") -> dict:
         content = [{"component": "div", "props": {"class": "font-weight-medium"}, "text": primary}]
         if sub_note:
@@ -1897,17 +1945,122 @@ class CloudAdultStrm(_PluginBase):
         return cell
 
     @classmethod
-    def _build_history_panel(
+    def _build_delete_stat_chips(cls, records: List[dict], *, dry_run: bool = False) -> List[dict]:
+        chips: List[dict] = []
+        if dry_run:
+            chips.append(cls._stat_chip("演练", "primary"))
+        error_statuses = {"ERROR", "ERR_NO_WEBDAV", "CIRCUIT_BREAKER", "SKIP_PATH_OUTSIDE"}
+        deleted_cloud = sum(1 for r in records if r.get("status") == "DELETE_OK")
+        cleaned_residual = sum(1 for r in records if r.get("status") == "DELETE_INBOX_ONLY")
+        errors = sum(1 for r in records if r.get("status") in error_statuses)
+        skipped = sum(
+            1
+            for r in records
+            if (str(r.get("status", "")).startswith("SKIP_") and r.get("status") not in error_statuses)
+            or r.get("status") == "DRY_DELETE"
+        )
+        total_freed = sum(int(r.get("cloud_size") or 0) for r in records if r.get("status") == "DELETE_OK")
+        if deleted_cloud > 0:
+            chips.append(cls._stat_chip(f"已删云端 {deleted_cloud}", "success"))
+        freed_str = cls._format_size_bytes(total_freed)
+        if freed_str:
+            chips.append(cls._stat_chip(f"释放 {freed_str}", "success"))
+        if cleaned_residual > 0:
+            chips.append(cls._stat_chip(f"清残留 {cleaned_residual}", "info"))
+        if skipped > 0:
+            chips.append(cls._stat_chip(f"跳过 {skipped}", "default"))
+        if errors > 0:
+            chips.append(cls._stat_chip(f"异常 {errors}", "error"))
+        return chips
+
+    @classmethod
+    def _build_organize_stat_chips(
         cls,
+        records: List[dict],
+        *,
+        dry_run: bool = False,
+        exists_override: Optional[int] = None,
+    ) -> List[dict]:
+        chips: List[dict] = []
+        if dry_run:
+            chips.append(cls._stat_chip("演练", "primary"))
+        moved_cnt = sum(1 for r in records if r.get("action") in ("MOVED", "MOVE_OK", "DRY_MOVE"))
+        exists_cnt = (
+            exists_override
+            if exists_override is not None
+            else sum(1 for r in records if r.get("action") in ("SKIP_EXISTS", "EXISTS"))
+        )
+        quar_cnt = sum(1 for r in records if r.get("action") in ("QUARANTINE", "DRY_QUARANTINE"))
+        err_cnt = sum(1 for r in records if r.get("action") == "ERROR")
+        clean_cnt = sum(1 for r in records if r.get("action") in ("CLEAN_SUMMARY", "DRY_CLEAN_SUMMARY"))
+        unparsed_cnt = sum(1 for r in records if r.get("action") == "UNPARSED")
+
+        if moved_cnt > 0:
+            chips.append(cls._stat_chip(f"已转移 {moved_cnt}", "success"))
+        if exists_cnt > 0:
+            chips.append(cls._stat_chip(f"滞留撞名 {exists_cnt}", "warning"))
+        if quar_cnt > 0:
+            chips.append(cls._stat_chip(f"隔离 {quar_cnt}", "warning"))
+        if err_cnt > 0:
+            chips.append(cls._stat_chip(f"报错 {err_cnt}", "error"))
+        if moved_cnt == 0 and exists_cnt == 0 and quar_cnt == 0 and err_cnt == 0:
+            if clean_cnt > 0:
+                chips.append(cls._stat_chip(f"已清杂 {clean_cnt}", "info"))
+            if unparsed_cnt > 0:
+                chips.append(cls._stat_chip(f"未识别 {unparsed_cnt}", "default"))
+        if not chips:
+            chips.append(cls._stat_chip("无变更", "default"))
+        return chips
+
+    @classmethod
+    def _build_ltx_stat_chips(cls, counts: Dict[str, int], *, dry_run: bool = False) -> List[dict]:
+        chips: List[dict] = []
+        if dry_run:
+            chips.append(cls._stat_chip("演练", "primary"))
+        completed = int(counts.get("COMPLETED", 0) or 0)
+        candidate = int(counts.get("CANDIDATE", 0) or 0)
+        submitted = int(counts.get("SUBMITTED", 0) or 0)
+        review = int(counts.get("REVIEW", 0) or 0)
+        failed = int(counts.get("FAILED", 0) or 0)
+        if completed > 0:
+            chips.append(cls._stat_chip(f"已完成 {completed}", "success"))
+        if candidate > 0:
+            chips.append(cls._stat_chip(f"待推 {candidate}", "info"))
+        if submitted > 0:
+            chips.append(cls._stat_chip(f"已推送 {submitted}", "primary"))
+        if review > 0:
+            chips.append(cls._stat_chip(f"复核 {review}", "warning"))
+        if failed > 0:
+            chips.append(cls._stat_chip(f"失败 {failed}", "error"))
+        if not chips:
+            chips.append(cls._stat_chip("暂无记录", "default"))
+        return chips
+
+    @classmethod
+    def _group_records_by_day(cls, records: List[dict], time_fn: Any) -> List[Tuple[str, List[dict]]]:
+        """Group records by YYYY-MM-DD descending (unknown dates last), preserving order within each day."""
+        buckets: Dict[str, List[dict]] = {}
+        for rec in records:
+            day, _, _ = cls._extract_date_and_hm(time_fn(rec))
+            buckets.setdefault(day, []).append(rec)
+        ordered_days = sorted((d for d in buckets if d != "未知日期"), reverse=True)
+        if "未知日期" in buckets:
+            ordered_days.append("未知日期")
+        return [(d, buckets[d]) for d in ordered_days]
+
+    @classmethod
+    def _build_daily_history_panel(
+        cls,
+        *,
         title: str,
         chips: List[dict],
         latest_time: str,
         headers: List[str],
-        rows: List[dict],
+        day_entries: List[Tuple[str, List[dict], List[dict]]],
         empty_text: str,
-        total_count: int = 0,
+        total_days: int = 0,
     ) -> dict:
-        """Build one collapsible VExpansionPanel with summary chips in title and compact VTable inside."""
+        """Build a two-level collapsible panel: category summary -> per-day expandable tables."""
         title_items: List[dict] = [
             {"component": "span", "props": {"class": "text-subtitle-2 font-weight-bold me-1"}, "text": title},
             *chips,
@@ -1921,31 +2074,68 @@ class CloudAdultStrm(_PluginBase):
                 }
             )
 
-        if rows:
+        if day_entries:
+            day_panels: List[dict] = []
+            for day_str, day_chips, day_rows in day_entries:
+                day_panels.append(
+                    {
+                        "component": "VExpansionPanel",
+                        "content": [
+                            {
+                                "component": "VExpansionPanelTitle",
+                                "props": {"class": "py-2"},
+                                "content": [
+                                    {
+                                        "component": "div",
+                                        "props": {"class": "d-flex align-center flex-wrap ga-2 w-100 pe-2"},
+                                        "content": [
+                                            {
+                                                "component": "span",
+                                                "props": {"class": "text-body-2 font-weight-medium me-1"},
+                                                "text": day_str,
+                                            },
+                                            *day_chips,
+                                        ],
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VExpansionPanelText",
+                                "content": [
+                                    {
+                                        "component": "VTable",
+                                        "props": {"hover": True, "density": "compact"},
+                                        "content": [
+                                            {
+                                                "component": "thead",
+                                                "content": [
+                                                    {
+                                                        "component": "tr",
+                                                        "content": [{"component": "th", "text": h} for h in headers],
+                                                    }
+                                                ],
+                                            },
+                                            {"component": "tbody", "content": day_rows},
+                                        ],
+                                    }
+                                ],
+                            },
+                        ],
+                    }
+                )
             panel_body: List[dict] = [
                 {
-                    "component": "VTable",
-                    "props": {"hover": True, "density": "compact"},
-                    "content": [
-                        {
-                            "component": "thead",
-                            "content": [
-                                {
-                                    "component": "tr",
-                                    "content": [{"component": "th", "text": h} for h in headers],
-                                }
-                            ],
-                        },
-                        {"component": "tbody", "content": rows},
-                    ],
+                    "component": "VExpansionPanels",
+                    "props": {"multiple": True, "variant": "accordion"},
+                    "content": day_panels,
                 }
             ]
-            if total_count > len(rows):
+            if total_days > len(day_entries):
                 panel_body.append(
                     {
                         "component": "div",
                         "props": {"class": "text-caption text-medium-emphasis mt-2"},
-                        "text": f"仅展示最近 {len(rows)} 条，共 {total_count} 条记录。",
+                        "text": f"仅展示最近 {len(day_entries)} 天，共 {total_days} 天记录。",
                     }
                 )
         else:
@@ -2059,78 +2249,46 @@ class CloudAdultStrm(_PluginBase):
             "ERROR": ("执行异常", "error"),
         }
         if del_audit:
-            error_statuses = {"ERROR", "ERR_NO_WEBDAV", "CIRCUIT_BREAKER", "SKIP_PATH_OUTSIDE"}
-            deleted_cloud = sum(1 for r in del_audit if r.get("status") == "DELETE_OK")
-            cleaned_residual = sum(1 for r in del_audit if r.get("status") == "DELETE_INBOX_ONLY")
-            errors = sum(1 for r in del_audit if r.get("status") in error_statuses)
-            skipped = sum(
-                1
-                for r in del_audit
-                if (str(r.get("status", "")).startswith("SKIP_") and r.get("status") not in error_statuses)
-                or r.get("status") == "DRY_DELETE"
-            )
-            total_freed = sum(int(r.get("cloud_size") or 0) for r in del_audit if r.get("status") == "DELETE_OK")
-            del_chips = [self._stat_chip(f"共 {len(del_audit)} 条")]
-            if deleted_cloud > 0:
-                del_chips.append(self._stat_chip(f"已删云端 {deleted_cloud}", "success"))
-            if cleaned_residual > 0:
-                del_chips.append(self._stat_chip(f"清残留 {cleaned_residual}", "info"))
-            if skipped > 0:
-                del_chips.append(self._stat_chip(f"跳过 {skipped}", "default"))
-            if errors > 0:
-                del_chips.append(self._stat_chip(f"异常 {errors}", "error"))
-            freed_str = self._format_size_bytes(total_freed)
-            if freed_str:
-                del_chips.append(self._stat_chip(f"释放 {freed_str}", "success"))
+            del_chips = self._build_delete_stat_chips(del_audit, dry_run=bool(self._delete_dry_run))
+            del_day_groups = self._group_records_by_day(del_audit, lambda r: r.get("time", ""))
+            del_day_entries: List[Tuple[str, List[dict], List[dict]]] = []
+            for day_str, recs in del_day_groups[:MAX_DAILY_GROUPS]:
+                day_chips = self._build_delete_stat_chips(recs, dry_run=False)
+                day_rows = []
+                for rec in recs:
+                    raw_st = rec.get("status", "")
+                    st_label, st_color = delete_status_map.get(raw_st, (raw_st, "default"))
+                    primary, sub_note, tooltip = self._format_delete_display(rec)
+                    day_rows.append(
+                        {
+                            "component": "tr",
+                            "content": [
+                                self._build_time_td(rec.get("time", "")),
+                                self._status_chip_td(st_label, st_color),
+                                {
+                                    "component": "td",
+                                    "props": {"class": "text-no-wrap"},
+                                    "text": self._short_zone_name(rec.get("zone", "")),
+                                },
+                                self._build_main_note_cell(primary, sub_note=sub_note, tooltip=tooltip),
+                            ],
+                        }
+                    )
+                del_day_entries.append((day_str, day_chips, day_rows))
 
-            d_rows = []
-            for rec in del_audit[:25]:
-                raw_st = rec.get("status", "")
-                st_label, st_color = delete_status_map.get(raw_st, (raw_st, "default"))
-                raw_time = str(rec.get("time") or "")
-                primary, sub_note, tooltip = self._format_delete_display(rec)
-                d_rows.append(
-                    {
-                        "component": "tr",
-                        "content": [
-                            {
-                                "component": "td",
-                                "props": {"class": "text-no-wrap text-caption", "title": raw_time},
-                                "text": self._short_time(raw_time),
-                            },
-                            {
-                                "component": "td",
-                                "props": {"class": "text-no-wrap"},
-                                "content": [
-                                    {
-                                        "component": "VChip",
-                                        "props": {"size": "small", "color": st_color, "variant": "tonal"},
-                                        "text": st_label,
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "td",
-                                "props": {"class": "text-no-wrap"},
-                                "text": self._short_zone_name(rec.get("zone", "")),
-                            },
-                            self._build_main_note_cell(primary, sub_note=sub_note, tooltip=tooltip),
-                        ],
-                    }
-                )
             history_panels.append(
-                self._build_history_panel(
+                self._build_daily_history_panel(
                     title="Emby 删片清 115",
                     chips=del_chips,
                     latest_time=self._short_time(del_audit[0].get("time", "")),
                     headers=["时间", "状态", "分区", "影片与备注"],
-                    rows=d_rows,
+                    day_entries=del_day_entries,
                     empty_text="暂无 Emby 删片联动记录",
-                    total_count=len(del_audit),
+                    total_days=len(del_day_groups),
                 )
             )
 
-        # 3. Organize audit panel (collapsible with stat chips)
+        # 3. Organize audit panel (collapsible with stat chips + daily sub-panels)
         org_action_map = {
             "MOVED": ("已清洗转移", "success"),
             "MOVE_OK": ("已清洗转移", "success"),
@@ -2150,81 +2308,54 @@ class CloudAdultStrm(_PluginBase):
         }
         if last_org or org_audit:
             display_org = self._prepare_organize_display_records(org_audit)
-            moved_cnt = sum(1 for r in display_org if r.get("action") in ("MOVED", "MOVE_OK", "DRY_MOVE"))
-            if last_org:
-                exists_cnt = int(last_org.get("exists", 0) or 0)
-            else:
-                exists_cnt = sum(1 for r in display_org if r.get("action") in ("SKIP_EXISTS", "EXISTS"))
-            quar_cnt = sum(1 for r in display_org if r.get("action") in ("QUARANTINE", "DRY_QUARANTINE"))
-            err_cnt = sum(1 for r in display_org if r.get("action") == "ERROR")
-
-            org_chips: List[dict] = []
-            if last_org:
-                org_chips.append(
-                    self._stat_chip(
-                        "演练" if last_org.get("dry_run") else "正式",
-                        "primary" if last_org.get("dry_run") else "success",
+            org_exists = int(last_org.get("exists", 0) or 0) if last_org else None
+            org_chips = self._build_organize_stat_chips(
+                display_org,
+                dry_run=bool(last_org.get("dry_run")) if last_org else False,
+                exists_override=org_exists,
+            )
+            org_day_groups = self._group_records_by_day(display_org, lambda r: r.get("time", ""))
+            org_day_entries: List[Tuple[str, List[dict], List[dict]]] = []
+            for day_str, recs in org_day_groups[:MAX_DAILY_GROUPS]:
+                day_chips = self._build_organize_stat_chips(recs, dry_run=False, exists_override=None)
+                day_rows = []
+                for rec in recs:
+                    raw_act = rec.get("action", "")
+                    act_label, act_color = org_action_map.get(raw_act, (raw_act, "default"))
+                    display_name, sub_note, tooltip = self._format_organize_display(rec)
+                    day_rows.append(
+                        {
+                            "component": "tr",
+                            "content": [
+                                self._build_time_td(rec.get("time", "")),
+                                self._status_chip_td(act_label, act_color),
+                                {
+                                    "component": "td",
+                                    "props": {"class": "text-no-wrap"},
+                                    "text": self._short_zone_name(rec.get("zone", "")),
+                                },
+                                self._build_main_note_cell(display_name, sub_note=sub_note, tooltip=tooltip),
+                            ],
+                        }
                     )
-                )
-            org_chips.append(self._stat_chip(f"已转移 {moved_cnt}", "success"))
-            if exists_cnt > 0:
-                org_chips.append(self._stat_chip(f"滞留撞名 {exists_cnt}", "warning"))
-            if quar_cnt > 0:
-                org_chips.append(self._stat_chip(f"隔离 {quar_cnt}", "warning"))
-            if err_cnt > 0:
-                org_chips.append(self._stat_chip(f"报错 {err_cnt}", "error"))
+                org_day_entries.append((day_str, day_chips, day_rows))
 
-            o_rows = []
-            for rec in display_org[:25]:
-                raw_act = rec.get("action", "")
-                act_label, act_color = org_action_map.get(raw_act, (raw_act, "default"))
-                raw_time = str(rec.get("time") or "")
-                display_name, sub_note, tooltip = self._format_organize_display(rec)
-                o_rows.append(
-                    {
-                        "component": "tr",
-                        "content": [
-                            {
-                                "component": "td",
-                                "props": {"class": "text-no-wrap text-caption", "title": raw_time},
-                                "text": self._short_time(raw_time),
-                            },
-                            {
-                                "component": "td",
-                                "props": {"class": "text-no-wrap"},
-                                "content": [
-                                    {
-                                        "component": "VChip",
-                                        "props": {"size": "small", "color": act_color, "variant": "tonal"},
-                                        "text": act_label,
-                                    }
-                                ],
-                            },
-                            {
-                                "component": "td",
-                                "props": {"class": "text-no-wrap"},
-                                "text": self._short_zone_name(rec.get("zone", "")),
-                            },
-                            self._build_main_note_cell(display_name, sub_note=sub_note, tooltip=tooltip),
-                        ],
-                    }
-                )
             org_latest = self._short_time(last_org.get("time") or (display_org[0].get("time") if display_org else ""))
             history_panels.append(
-                self._build_history_panel(
+                self._build_daily_history_panel(
                     title="云端清洗转移",
                     chips=org_chips,
                     latest_time=org_latest,
                     headers=["时间", "动作", "分区", "文件与备注"],
-                    rows=o_rows,
+                    day_entries=org_day_entries,
                     empty_text="最近整理无变更条目",
-                    total_count=len(display_org),
+                    total_days=len(org_day_groups),
                 )
             )
 
-        # 4. LTX upgrade queue panel (collapsible with stat chips)
+        # 4. LTX upgrade queue panel (collapsible with stat chips + daily sub-panels)
         last_ltx = self.get_data("last_ltx_summary") or {}
-        ltx_rows_data = self._ltx_store.recent(25) if self._ltx_store else []
+        ltx_rows_data = self._ltx_store.recent(MAX_AUDIT_ITEMS) if self._ltx_store else []
         ltx_counts = self._ltx_store.summary_counts() if self._ltx_store else {}
         ltx_status_map = {
             "CANDIDATE": ("待推送下载", "info"),
@@ -2235,56 +2366,47 @@ class CloudAdultStrm(_PluginBase):
             "SKIPPED": ("已跳过", "default"),
         }
         if last_ltx or ltx_rows_data:
-            ltx_chips: List[dict] = []
-            if last_ltx:
-                is_ltx_dry = bool(last_ltx.get("dry_run", True))
-                ltx_chips.append(self._stat_chip("演练" if is_ltx_dry else "正式", "primary" if is_ltx_dry else "success"))
-            ltx_chips.extend([
-                self._stat_chip(f"待推 {ltx_counts.get('CANDIDATE', 0)}", "info"),
-                self._stat_chip(f"已推送 {ltx_counts.get('SUBMITTED', 0)}", "primary"),
-                self._stat_chip(f"已完成 {ltx_counts.get('COMPLETED', 0)}", "success"),
-            ])
-            if ltx_counts.get("REVIEW", 0) > 0:
-                ltx_chips.append(self._stat_chip(f"复核 {ltx_counts.get('REVIEW', 0)}", "warning"))
-            if ltx_counts.get("FAILED", 0) > 0:
-                ltx_chips.append(self._stat_chip(f"失败 {ltx_counts.get('FAILED', 0)}", "error"))
+            ltx_chips = self._build_ltx_stat_chips(
+                ltx_counts,
+                dry_run=bool(last_ltx.get("dry_run", False)) if last_ltx else False,
+            )
+            ltx_day_groups = self._group_records_by_day(ltx_rows_data, self._ltx_record_time)
+            ltx_day_entries: List[Tuple[str, List[dict], List[dict]]] = []
+            for day_str, recs in ltx_day_groups[:MAX_DAILY_GROUPS]:
+                day_counts: Dict[str, int] = {}
+                for r in recs:
+                    st_k = str(r.get("status") or "")
+                    day_counts[st_k] = day_counts.get(st_k, 0) + 1
+                day_chips = self._build_ltx_stat_chips(day_counts, dry_run=False)
+                day_rows = []
+                for rec in recs:
+                    st_label, st_color = ltx_status_map.get(rec.get("status", ""), (rec.get("status", ""), "default"))
+                    reason_cn = "有码未破解" if rec.get("reason") == "censored" else "老破解版"
+                    day_rows.append(
+                        {
+                            "component": "tr",
+                            "content": [
+                                self._build_time_td(self._ltx_record_time(rec)),
+                                {"component": "td", "props": {"class": "text-no-wrap font-weight-medium"}, "text": rec.get("code", "")},
+                                self._status_chip_td(st_label, st_color),
+                                self._build_main_note_cell(reason_cn, sub_note=str(rec.get("detail") or "")),
+                            ],
+                        }
+                    )
+                ltx_day_entries.append((day_str, day_chips, day_rows))
 
-            l_rows = []
-            for rec in ltx_rows_data:
-                st_label, st_color = ltx_status_map.get(rec.get("status", ""), (rec.get("status", ""), "default"))
-                reason_cn = "有码未破解" if rec.get("reason") == "censored" else "老破解版"
-                l_rows.append(
-                    {
-                        "component": "tr",
-                        "content": [
-                            {"component": "td", "props": {"class": "text-no-wrap font-weight-medium"}, "text": rec.get("code", "")},
-                            {
-                                "component": "td",
-                                "props": {"class": "text-no-wrap"},
-                                "content": [
-                                    {
-                                        "component": "VChip",
-                                        "props": {"size": "small", "color": st_color, "variant": "tonal"},
-                                        "text": st_label,
-                                    }
-                                ],
-                            },
-                            {"component": "td", "props": {"class": "text-no-wrap"}, "text": reason_cn},
-                            {"component": "td", "text": rec.get("detail", "")},
-                        ],
-                    }
-                )
             ltx_latest = self._short_time(
-                last_ltx.get("time") or (ltx_rows_data[0].get("updated_at") if ltx_rows_data else "")
+                last_ltx.get("time") or (self._ltx_record_time(ltx_rows_data[0]) if ltx_rows_data else "")
             )
             history_panels.append(
-                self._build_history_panel(
+                self._build_daily_history_panel(
                     title="LTX 破解洗版",
                     chips=ltx_chips,
                     latest_time=ltx_latest,
-                    headers=["番号", "洗版状态", "老片类型", "说明"],
-                    rows=l_rows,
+                    headers=["时间", "番号", "洗版状态", "老片与说明"],
+                    day_entries=ltx_day_entries,
                     empty_text="暂无 LTX 洗版队列记录",
+                    total_days=len(ltx_day_groups),
                 )
             )
 
