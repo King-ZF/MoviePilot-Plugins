@@ -62,7 +62,7 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端清洗转移、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
     plugin_icon = "https://raw.githubusercontent.com/ZACKLZ/MoviePilot-Plugins/main/icons/CloudAdultStrm.png?v=2"
-    plugin_version = "2.1.7"
+    plugin_version = "2.1.8"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -319,11 +319,243 @@ class CloudAdultStrm(_PluginBase):
         except Exception as exc:
             logger.warning(f"[CloudAdultStrm] Notification failed: {exc}")
 
+    _ORG_ACTION_PRIORITY: Dict[str, int] = {
+        "ERROR": 0,
+        "QUARANTINE": 1,
+        "DRY_QUARANTINE": 1,
+        "MOVE_OK": 2,
+        "MOVED": 2,
+        "DRY_MOVE": 2,
+        "UNPARSED": 3,
+        "SKIP_EXISTS": 4,
+        "EXISTS": 4,
+        "CLEAN_SUMMARY": 5,
+        "DRY_CLEAN_SUMMARY": 5,
+        "DEL_JUNK": 6,
+        "DRY_DEL_JUNK": 6,
+        "DEL_EMPTY_DIR": 7,
+        "DRY_DEL_EMPTY_DIR": 7,
+    }
+
+    @staticmethod
+    def _format_clean_note(junk_cnt: int, dir_cnt: int, prefix: str = "") -> str:
+        parts: List[str] = []
+        if junk_cnt > 0:
+            parts.append(f"清杂 {junk_cnt} 项")
+        if dir_cnt > 0:
+            parts.append(f"清空目录 {dir_cnt} 个")
+        if not parts:
+            return ""
+        body = " · ".join(parts)
+        return f"{prefix}{body}" if prefix else body
+
+    @classmethod
+    def _compact_organize_run_events(cls, events: List[dict]) -> List[dict]:
+        """Fold companion junk/empty-dir events into primary move rows and sort by priority."""
+        if not events:
+            return []
+
+        junk_groups: Dict[Tuple[str, bool, str], List[dict]] = {}
+        dir_groups: Dict[Tuple[str, bool, str], List[dict]] = {}
+        primary: List[dict] = []
+
+        for ev in events:
+            act = str(ev.get("action") or "")
+            zone = str(ev.get("zone") or "")
+            src = str(ev.get("src") or "").rstrip("/")
+            if act in ("DEL_JUNK", "DRY_DEL_JUNK"):
+                is_dry = act == "DRY_DEL_JUNK"
+                parent = str(PurePosixPath(src).parent) if src else ""
+                junk_groups.setdefault((zone, is_dry, parent), []).append(ev)
+            elif act in ("DEL_EMPTY_DIR", "DRY_DEL_EMPTY_DIR"):
+                is_dry = act == "DRY_DEL_EMPTY_DIR"
+                dir_groups.setdefault((zone, is_dry, src), []).append(ev)
+            else:
+                primary.append(dict(ev))
+
+        consumed_junk: set = set()
+        consumed_dirs: set = set()
+        out: List[dict] = []
+
+        for item in primary:
+            act = str(item.get("action") or "")
+            zone = str(item.get("zone") or "")
+            if act in ("MOVE_OK", "MOVED", "DRY_MOVE"):
+                is_dry = act == "DRY_MOVE"
+                src = str(item.get("src") or "").rstrip("/")
+                parent = str(PurePosixPath(src).parent) if src else ""
+                key = (zone, is_dry, parent)
+                j_cnt = len(junk_groups.get(key, [])) if key not in consumed_junk else 0
+                d_cnt = len(dir_groups.get(key, [])) if key not in consumed_dirs else 0
+                if j_cnt or d_cnt:
+                    if j_cnt:
+                        consumed_junk.add(key)
+                        item["junk_count"] = int(item.get("junk_count") or 0) + j_cnt
+                    if d_cnt:
+                        consumed_dirs.add(key)
+                        item["cleaned_dir_count"] = int(item.get("cleaned_dir_count") or 0) + d_cnt
+                    note = cls._format_clean_note(j_cnt, d_cnt, prefix="顺带")
+                    existing_detail = str(item.get("detail") or "").strip()
+                    if note and note not in existing_detail:
+                        item["detail"] = f"{existing_detail} · {note}" if existing_detail else note
+            elif act in ("SKIP_EXISTS", "EXISTS"):
+                item["skip_count"] = int(item.get("skip_count") or 1)
+            out.append(item)
+
+        leftover_buckets: Dict[Tuple[str, bool], Dict[str, Any]] = {}
+        for key, j_list in junk_groups.items():
+            if key in consumed_junk:
+                continue
+            zone, is_dry, _ = key
+            b = leftover_buckets.setdefault((zone, is_dry), {"junk": 0, "dirs": 0, "time": "", "sample": ""})
+            b["junk"] += len(j_list)
+            if not b["time"] and j_list[0].get("time"):
+                b["time"] = str(j_list[0].get("time"))
+            if not b["sample"] and j_list[0].get("src"):
+                b["sample"] = str(j_list[0].get("src"))
+
+        for key, d_list in dir_groups.items():
+            if key in consumed_dirs:
+                continue
+            zone, is_dry, _ = key
+            b = leftover_buckets.setdefault((zone, is_dry), {"junk": 0, "dirs": 0, "time": "", "sample": ""})
+            b["dirs"] += len(d_list)
+            if not b["time"] and d_list[0].get("time"):
+                b["time"] = str(d_list[0].get("time"))
+            if d_list[-1].get("src"):
+                b["sample"] = str(d_list[-1].get("src"))
+
+        for (zone, is_dry), b in leftover_buckets.items():
+            out.append(
+                {
+                    "time": b["time"],
+                    "action": "DRY_CLEAN_SUMMARY" if is_dry else "CLEAN_SUMMARY",
+                    "zone": zone,
+                    "src": b["sample"],
+                    "dest": "",
+                    "detail": cls._format_clean_note(b["junk"], b["dirs"]),
+                    "junk_count": b["junk"],
+                    "cleaned_dir_count": b["dirs"],
+                }
+            )
+
+        out.sort(key=lambda e: cls._ORG_ACTION_PRIORITY.get(str(e.get("action") or ""), 9))
+        return out
+
+    @classmethod
+    def _prepare_organize_display_records(cls, org_audit: List[dict]) -> List[dict]:
+        """Pure read-time deduplication, companion folding, and per-batch priority ordering."""
+        if not org_audit:
+            return []
+
+        skip_counts: Dict[Tuple[str, str], int] = {}
+        for rec in org_audit:
+            if rec.get("action") in ("SKIP_EXISTS", "EXISTS"):
+                key = (str(rec.get("src") or "").rstrip("/"), str(rec.get("dest") or "").rstrip("/"))
+                skip_counts[key] = skip_counts.get(key, 0) + int(rec.get("skip_count") or 1)
+
+        seen_skips: set = set()
+        batch_order: List[str] = []
+        batches: Dict[str, List[dict]] = {}
+
+        for rec in org_audit:
+            item = dict(rec)
+            act = str(item.get("action") or "")
+            if act in ("SKIP_EXISTS", "EXISTS"):
+                key = (str(item.get("src") or "").rstrip("/"), str(item.get("dest") or "").rstrip("/"))
+                if key in seen_skips:
+                    continue
+                seen_skips.add(key)
+                total = skip_counts.get(key, int(item.get("skip_count") or 1))
+                item["skip_count"] = total
+                cur_detail = str(item.get("detail") or "")
+                if total > 1 and (
+                    not cur_detail
+                    or cur_detail.startswith("已连续跳过")
+                    or cur_detail == "目标目录已有同名文件，源目录未动"
+                ):
+                    item["detail"] = f"已连续跳过 {total} 次（源目录滞留同名文件，请核查）"
+
+            batch_key = str(item.get("time") or "")[:16]
+            if batch_key not in batches:
+                batch_order.append(batch_key)
+                batches[batch_key] = []
+            batches[batch_key].append(item)
+
+        result: List[dict] = []
+        for bk in batch_order:
+            result.extend(cls._compact_organize_run_events(batches[bk]))
+        return result
+
     def _append_organize_audit(self, events: List[dict]) -> None:
         if not events:
             return
-        cur = self.get_data("organize_audit") or []
-        merged = (events + cur)[:MAX_AUDIT_ITEMS]
+        cur = [dict(r) for r in (self.get_data("organize_audit") or [])]
+
+        resolved_dests = {
+            str(e.get("dest") or "").rstrip("/")
+            for e in events
+            if e.get("action") in ("MOVE_OK", "MOVED") and e.get("dest")
+        }
+        resolved_srcs = {
+            str(e.get("src") or "").rstrip("/")
+            for e in events
+            if e.get("action") in ("MOVE_OK", "MOVED") and e.get("src")
+        }
+
+        existing_skip_counts: Dict[Tuple[str, str], int] = {}
+        for r in cur:
+            if r.get("action") in ("SKIP_EXISTS", "EXISTS"):
+                key = (str(r.get("src") or "").rstrip("/"), str(r.get("dest") or "").rstrip("/"))
+                existing_skip_counts[key] = existing_skip_counts.get(key, 0) + int(r.get("skip_count") or 1)
+
+        incoming_skip_keys: set = set()
+        new_items: List[dict] = []
+        for ev in events:
+            item = dict(ev)
+            act = str(item.get("action") or "")
+            if act in ("SKIP_EXISTS", "EXISTS"):
+                key = (str(item.get("src") or "").rstrip("/"), str(item.get("dest") or "").rstrip("/"))
+                if key in incoming_skip_keys:
+                    for prev_item in new_items:
+                        if prev_item.get("action") in ("SKIP_EXISTS", "EXISTS") and (
+                            str(prev_item.get("src") or "").rstrip("/"),
+                            str(prev_item.get("dest") or "").rstrip("/"),
+                        ) == key:
+                            prev_item["skip_count"] = int(prev_item.get("skip_count") or 1) + int(item.get("skip_count") or 1)
+                            prev_item["detail"] = f"已连续跳过 {prev_item['skip_count']} 次（源目录滞留同名文件，请核查）"
+                            break
+                    continue
+                incoming_skip_keys.add(key)
+                count = existing_skip_counts.get(key, 0) + int(item.get("skip_count") or 1)
+                item["skip_count"] = count
+                item["detail"] = (
+                    f"已连续跳过 {count} 次（源目录滞留同名文件，请核查）"
+                    if count > 1
+                    else str(item.get("detail") or "")
+                )
+            new_items.append(item)
+
+        remaining_cur: List[dict] = []
+        seen_old_skips: set = set()
+        for r in cur:
+            act = str(r.get("action") or "")
+            if act in ("SKIP_EXISTS", "EXISTS"):
+                src_n = str(r.get("src") or "").rstrip("/")
+                dest_n = str(r.get("dest") or "").rstrip("/")
+                key = (src_n, dest_n)
+                if key in incoming_skip_keys or dest_n in resolved_dests or src_n in resolved_srcs:
+                    continue
+                if key in seen_old_skips:
+                    continue
+                seen_old_skips.add(key)
+                total = existing_skip_counts.get(key, int(r.get("skip_count") or 1))
+                r["skip_count"] = total
+                if total > 1:
+                    r["detail"] = f"已连续跳过 {total} 次（源目录滞留同名文件，请核查）"
+            remaining_cur.append(r)
+
+        merged = (new_items + remaining_cur)[:MAX_AUDIT_ITEMS]
         self.save_data("organize_audit", merged)
 
     def _build_ltx_upgrader(self, avdb=None, emby_dates: Optional[Dict[str, int]] = None) -> LtxUpgrader:
@@ -454,7 +686,7 @@ class CloudAdultStrm(_PluginBase):
 
             summary = stats.to_dict()
             logger.info(f"[CloudAdultStrm] Organize done (dry={self._organize_dry_run}): {summary}")
-            self._append_organize_audit(list(reversed(stats.events)))
+            self._append_organize_audit(self._compact_organize_run_events(stats.events))
             self.save_data(
                 "last_organize_summary",
                 {
@@ -1601,10 +1833,32 @@ class CloudAdultStrm(_PluginBase):
     @classmethod
     def _format_organize_display(cls, rec: dict) -> Tuple[str, str, str]:
         """Build (display_name, sub_note, tooltip) for organize audit rows."""
+        action = str(rec.get("action") or "")
         raw_path = str(rec.get("dest") or rec.get("src") or "")
         src_path = str(rec.get("src") or "")
         zone_short = cls._short_zone_name(rec.get("zone", ""))
         detail = str(rec.get("detail") or "")
+
+        tooltip_parts: List[str] = []
+        if src_path and src_path != raw_path:
+            tooltip_parts.append(f"源：{src_path}")
+        if raw_path:
+            tooltip_parts.append(f"目标：{raw_path}")
+        tooltip = "\n".join(tooltip_parts)
+
+        if action in ("CLEAN_SUMMARY", "DRY_CLEAN_SUMMARY"):
+            return "杂项与空目录清理", detail, tooltip
+
+        if action in ("DEL_EMPTY_DIR", "DRY_DEL_EMPTY_DIR") and detail == "清理残留空文件夹":
+            detail = ""
+
+        if action in ("SKIP_EXISTS", "EXISTS") and not detail:
+            skip_count = int(rec.get("skip_count") or 1)
+            detail = (
+                f"已连续跳过 {skip_count} 次（源目录滞留同名文件，请核查）"
+                if skip_count > 1
+                else "目标目录已有同名文件，源目录未动"
+            )
 
         skip_parents = {
             "", "/", ".", "JP", "EN", "CN", "VR",
@@ -1620,12 +1874,7 @@ class CloudAdultStrm(_PluginBase):
         else:
             display_name = "-"
 
-        tooltip_parts: List[str] = []
-        if src_path and src_path != raw_path:
-            tooltip_parts.append(f"源：{src_path}")
-        if raw_path:
-            tooltip_parts.append(f"目标：{raw_path}")
-        return display_name, detail, "\n".join(tooltip_parts)
+        return display_name, detail, tooltip
 
     @staticmethod
     def _stat_chip(text: str, color: str = "default") -> dict:
@@ -1886,6 +2135,8 @@ class CloudAdultStrm(_PluginBase):
             "MOVED": ("已清洗转移", "success"),
             "MOVE_OK": ("已清洗转移", "success"),
             "DRY_MOVE": ("演练拟转移", "primary"),
+            "CLEAN_SUMMARY": ("已清杂项", "info"),
+            "DRY_CLEAN_SUMMARY": ("演练拟清杂", "info"),
             "DEL_JUNK": ("已清广告杂项", "info"),
             "DRY_DEL_JUNK": ("演练拟清杂", "info"),
             "DEL_EMPTY_DIR": ("已清残留空目录", "info"),
@@ -1898,18 +2149,14 @@ class CloudAdultStrm(_PluginBase):
             "ERROR": ("执行报错", "error"),
         }
         if last_org or org_audit:
+            display_org = self._prepare_organize_display_records(org_audit)
+            moved_cnt = sum(1 for r in display_org if r.get("action") in ("MOVED", "MOVE_OK", "DRY_MOVE"))
             if last_org:
-                moved_cnt = int(last_org.get("moved", 0) or 0)
-                deleted_cnt = int(last_org.get("deleted", 0) or 0)
-                cleaned_cnt = int(last_org.get("cleaned_dirs", 0) or 0)
-                quar_cnt = int(last_org.get("quarantined", 0) or 0)
-                err_cnt = int(last_org.get("errors", 0) or 0)
+                exists_cnt = int(last_org.get("exists", 0) or 0)
             else:
-                moved_cnt = sum(1 for r in org_audit if r.get("action") in ("MOVED", "MOVE_OK", "DRY_MOVE"))
-                deleted_cnt = sum(1 for r in org_audit if r.get("action") in ("DEL_JUNK", "DRY_DEL_JUNK"))
-                cleaned_cnt = sum(1 for r in org_audit if r.get("action") in ("DEL_EMPTY_DIR", "DRY_DEL_EMPTY_DIR"))
-                quar_cnt = sum(1 for r in org_audit if r.get("action") in ("QUARANTINE", "DRY_QUARANTINE"))
-                err_cnt = sum(1 for r in org_audit if r.get("action") == "ERROR")
+                exists_cnt = sum(1 for r in display_org if r.get("action") in ("SKIP_EXISTS", "EXISTS"))
+            quar_cnt = sum(1 for r in display_org if r.get("action") in ("QUARANTINE", "DRY_QUARANTINE"))
+            err_cnt = sum(1 for r in display_org if r.get("action") == "ERROR")
 
             org_chips: List[dict] = []
             if last_org:
@@ -1919,18 +2166,16 @@ class CloudAdultStrm(_PluginBase):
                         "primary" if last_org.get("dry_run") else "success",
                     )
                 )
-            org_chips.append(self._stat_chip(f"转移 {moved_cnt}", "success"))
-            if deleted_cnt > 0:
-                org_chips.append(self._stat_chip(f"清杂 {deleted_cnt}", "info"))
-            if cleaned_cnt > 0:
-                org_chips.append(self._stat_chip(f"清空目录 {cleaned_cnt}", "info"))
+            org_chips.append(self._stat_chip(f"已转移 {moved_cnt}", "success"))
+            if exists_cnt > 0:
+                org_chips.append(self._stat_chip(f"滞留撞名 {exists_cnt}", "warning"))
             if quar_cnt > 0:
                 org_chips.append(self._stat_chip(f"隔离 {quar_cnt}", "warning"))
             if err_cnt > 0:
                 org_chips.append(self._stat_chip(f"报错 {err_cnt}", "error"))
 
             o_rows = []
-            for rec in org_audit[:25]:
+            for rec in display_org[:25]:
                 raw_act = rec.get("action", "")
                 act_label, act_color = org_action_map.get(raw_act, (raw_act, "default"))
                 raw_time = str(rec.get("time") or "")
@@ -1964,7 +2209,7 @@ class CloudAdultStrm(_PluginBase):
                         ],
                     }
                 )
-            org_latest = self._short_time(last_org.get("time") or (org_audit[0].get("time") if org_audit else ""))
+            org_latest = self._short_time(last_org.get("time") or (display_org[0].get("time") if display_org else ""))
             history_panels.append(
                 self._build_history_panel(
                     title="云端清洗转移",
@@ -1973,7 +2218,7 @@ class CloudAdultStrm(_PluginBase):
                     headers=["时间", "动作", "分区", "文件与备注"],
                     rows=o_rows,
                     empty_text="最近整理无变更条目",
-                    total_count=len(org_audit),
+                    total_count=len(display_org),
                 )
             )
 

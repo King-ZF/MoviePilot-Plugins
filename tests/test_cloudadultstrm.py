@@ -1414,9 +1414,9 @@ class TestPluginV217Dashboard(unittest.TestCase):
             org_title_texts = _collect_texts(panels[1]["content"][0])
             self.assertIn("云端清洗转移", org_title_texts)
             self.assertIn("正式", org_title_texts)
-            self.assertIn("转移 2", org_title_texts)
-            self.assertIn("清杂 1", org_title_texts)
-            self.assertIn("清空目录 1", org_title_texts)
+            self.assertIn("已转移 1", org_title_texts)
+            self.assertNotIn("清杂 1", org_title_texts)
+            self.assertNotIn("清空目录 1", org_title_texts)
             org_body_texts = _collect_texts(panels[1]["content"][1])
             self.assertIn("SSIS-001.mp4", org_body_texts)
             self.assertNotIn("/115open/media/9KG/9KG_input/JP/SSIS-001.mp4", org_body_texts)
@@ -1432,6 +1432,174 @@ class TestPluginV217Dashboard(unittest.TestCase):
             empty_page = plugin.get_page()
             self.assertEqual(len(empty_page), 1)
             self.assertIn("暂无运行数据", empty_page[0]["text"])
+
+    def test_v218_ad_video_cannot_steal_movie_slot(self):
+        from cloudadultstrm.sanitizer import DEFAULT_EXTRA_JUNK_KEYWORDS
+
+        extras = [k.strip() for k in DEFAULT_EXTRA_JUNK_KEYWORDS.split(",") if k.strip()]
+        dav = FakeDAV(
+            {
+                "/115open/云下载/adult/JP": {"is_dir": True, "size": 0},
+                # 1) Exact real-world failure: 1.91MB game ad sorts alphabetically BEFORE 4k688.com@MIKR-139-LTX.mp4
+                "/115open/云下载/adult/JP/MIKR-139-LTX": {"is_dir": True, "size": 0},
+                "/115open/云下载/adult/JP/MIKR-139-LTX/18+游戏大全(996gg.cc)-七龍珠H版-三國志H版-三國群淫傳等.mp4": {
+                    "is_dir": False,
+                    "size": 2_001_226,
+                },
+                "/115open/云下载/adult/JP/MIKR-139-LTX/4k688.com@MIKR-139-LTX.mp4": {
+                    "is_dir": False,
+                    "size": 5_275_193_150,
+                },
+                # 2) Unknown-keyword 12MB ad inside code-named folder MUST still be caught by <40MB rule
+                "/115open/云下载/adult/JP/PRED-905-LTX": {"is_dir": True, "size": 0},
+                "/115open/云下载/adult/JP/PRED-905-LTX/000_promo.mp4": {
+                    "is_dir": False,
+                    "size": 12_000_000,
+                },
+                "/115open/云下载/adult/JP/PRED-905-LTX/4k688.com@PRED-905-LTX.mp4": {
+                    "is_dir": False,
+                    "size": 5_855_721_810,
+                },
+                # 3) 60MB non-keyword clip vs 5GB feature: largest-first ensures the feature wins the slot
+                "/115open/云下载/adult/JP/PBD-533-LTX": {"is_dir": True, "size": 0},
+                "/115open/云下载/adult/JP/PBD-533-LTX/000_sample.mp4": {
+                    "is_dir": False,
+                    "size": 60_000_000,
+                },
+                "/115open/云下载/adult/JP/PBD-533-LTX/4k688.com@PBD-533-LTX.mp4": {
+                    "is_dir": False,
+                    "size": 5_500_000_000,
+                },
+                # 4) Generic-named real 3GB video inside code folder STILL falls back to parent code
+                "/115open/云下载/adult/JP/SSIS-123-LTX": {"is_dir": True, "size": 0},
+                "/115open/云下载/adult/JP/SSIS-123-LTX/video.mp4": {
+                    "is_dir": False,
+                    "size": 3_200_000_000,
+                },
+                "/115open/media/adult/inbox/JP": {"is_dir": True, "size": 0},
+            }
+        )
+        rule = ZoneRule(
+            "/115open/云下载/adult/JP",
+            "/115open/media/adult/inbox/JP",
+            "/tmp/in",
+            "/tmp/lib",
+            "/115media/JP",
+            "JP",
+        )
+        org = CloudOrganizer(dav, small_ad_mb=40, extra_junk_keywords=extras)
+        stats = org.run_zone(rule, dry_run=False)
+
+        self.assertEqual(stats.moved, 4)
+        self.assertEqual(stats.deleted, 2)
+        self.assertEqual(stats.exists, 1)  # 60MB 000_sample.mp4 hits SKIP_EXISTS AFTER 5.5GB feature wins!
+        self.assertIn("/115open/media/adult/inbox/JP/MIKR-139-LTX.mp4", dav.tree)
+        self.assertEqual(dav.tree["/115open/media/adult/inbox/JP/MIKR-139-LTX.mp4"]["size"], 5_275_193_150)
+        self.assertIn("/115open/media/adult/inbox/JP/PRED-905-LTX.mp4", dav.tree)
+        self.assertEqual(dav.tree["/115open/media/adult/inbox/JP/PRED-905-LTX.mp4"]["size"], 5_855_721_810)
+        self.assertIn("/115open/media/adult/inbox/JP/PBD-533-LTX.mp4", dav.tree)
+        self.assertEqual(dav.tree["/115open/media/adult/inbox/JP/PBD-533-LTX.mp4"]["size"], 5_500_000_000)
+        self.assertIn("/115open/media/adult/inbox/JP/SSIS-123-LTX.mp4", dav.tree)
+        self.assertEqual(dav.tree["/115open/media/adult/inbox/JP/SSIS-123-LTX.mp4"]["size"], 3_200_000_000)
+        self.assertNotIn("/115open/云下载/adult/JP/MIKR-139-LTX", dav.tree)
+        self.assertNotIn("/115open/云下载/adult/JP/PRED-905-LTX", dav.tree)
+        self.assertNotIn("/115open/云下载/adult/JP/SSIS-123-LTX", dav.tree)
+
+    def test_v218_organize_audit_compaction_dedup_and_display(self):
+        def _collect_texts(node):
+            out = []
+            if isinstance(node, dict):
+                if node.get("text"):
+                    out.append(str(node["text"]))
+                for child in node.get("content") or []:
+                    out.extend(_collect_texts(child))
+            elif isinstance(node, list):
+                for item in node:
+                    out.extend(_collect_texts(item))
+            return out
+
+        plugin = CloudAdultStrm()
+        plugin.init_plugin({"enabled": True})
+
+        # 1) _compact_organize_run_events folds companion junk + empty dir into MOVE_OK & sorts by priority
+        raw_events = [
+            {"time": "2026-12-14 15:32:17", "action": "MOVE_OK", "zone": "JP:JP", "src": "/115open/云下载/9KG/JP/JUR-390-LTX/489155.com@JUR-390-LTX.mp4", "dest": "/115open/media/9KG/9KG_input/JP/JUR-390-LTX.mp4", "detail": ""},
+            {"time": "2026-12-14 15:32:18", "action": "DEL_JUNK", "zone": "JP:JP", "src": "/115open/云下载/9KG/JP/JUR-390-LTX/ad1.html", "dest": "", "detail": ""},
+            {"time": "2026-12-14 15:32:18", "action": "DEL_JUNK", "zone": "JP:JP", "src": "/115open/云下载/9KG/JP/JUR-390-LTX/ad2.txt", "dest": "", "detail": ""},
+            {"time": "2026-12-14 15:32:19", "action": "SKIP_EXISTS", "zone": "JP:JP", "src": "/115open/云下载/9KG/JP/PRED-905-LTX/4k688.com@PRED-905-LTX.mp4", "dest": "/115open/media/9KG/9KG_input/JP/PRED-905-LTX.mp4", "detail": ""},
+            {"time": "2026-12-14 15:32:19", "action": "ERROR", "zone": "JP:JP", "src": "/115open/云下载/9KG/JP/bad.mp4", "dest": "", "detail": "timeout"},
+            {"time": "2026-12-14 15:32:19", "action": "DEL_EMPTY_DIR", "zone": "JP:JP", "src": "/115open/云下载/9KG/JP/JUR-390-LTX", "dest": "", "detail": ""},
+        ]
+        compacted = plugin._compact_organize_run_events(raw_events)
+        self.assertEqual([e["action"] for e in compacted], ["ERROR", "MOVE_OK", "SKIP_EXISTS"])
+        self.assertEqual(compacted[1]["detail"], "顺带清杂 2 项 · 清空目录 1 个")
+
+        # 2) _append_organize_audit deduplicates persistent SKIP_EXISTS & auto-clears upon real MOVE_OK
+        store = {}
+        plugin.get_data = lambda k: store.get(k)
+        plugin.save_data = lambda k, v: store.__setitem__(k, v)
+
+        skip_rec = {
+            "time": "2026-12-14 08:00:02",
+            "action": "SKIP_EXISTS",
+            "zone": "JP:JP",
+            "src": "/115open/云下载/9KG/JP/PRED-905-LTX/4k688.com@PRED-905-LTX.mp4",
+            "dest": "/115open/media/9KG/9KG_input/JP/PRED-905-LTX.mp4",
+            "detail": "",
+        }
+        plugin._append_organize_audit([dict(skip_rec)])
+        plugin._append_organize_audit([{**skip_rec, "time": "2026-12-14 12:00:02"}])
+        plugin._append_organize_audit([{**skip_rec, "time": "2026-12-14 15:32:19"}])
+        cur = store["organize_audit"]
+        self.assertEqual(len(cur), 1)
+        self.assertEqual(cur[0]["skip_count"], 3)
+        self.assertIn("已连续跳过 3 次", cur[0]["detail"])
+
+        # Real move to same dest clears stale SKIP_EXISTS!
+        plugin._append_organize_audit([
+            {
+                "time": "2026-12-14 16:05:00",
+                "action": "MOVE_OK",
+                "zone": "JP:JP",
+                "src": "/115open/云下载/9KG/JP/PRED-905-LTX/4k688.com@PRED-905-LTX.mp4",
+                "dest": "/115open/media/9KG/9KG_input/JP/PRED-905-LTX.mp4",
+                "detail": "顺带清空目录 1 个",
+            }
+        ])
+        cur = store["organize_audit"]
+        self.assertEqual(len(cur), 1)
+        self.assertEqual(cur[0]["action"], "MOVE_OK")
+
+        # 3) Legacy v2.1.7 uncompacted DB rows render cleanly in get_page() without mutating input
+        legacy_audit = [
+            {"time": "2026-12-14 15:32:19", "action": "DEL_EMPTY_DIR", "zone": "JP:JP", "src": "/115open/云下载/9KG/JP/JUR-390-LTX", "dest": "", "detail": "清理残留空文件夹"},
+            {"time": "2026-12-14 15:32:19", "action": "SKIP_EXISTS", "zone": "JP:JP", "src": "/115open/云下载/9KG/JP/PRED-905-LTX/4k688.com@PRED-905-LTX.mp4", "dest": "/115open/media/9KG/9KG_input/JP/PRED-905-LTX.mp4", "detail": ""},
+            {"time": "2026-12-14 15:32:18", "action": "DEL_JUNK", "zone": "JP:JP", "src": "/115open/云下载/9KG/JP/JUR-390-LTX/聚合全网.html", "dest": "", "detail": ""},
+            {"time": "2026-12-14 15:32:17", "action": "MOVE_OK", "zone": "JP:JP", "src": "/115open/云下载/9KG/JP/JUR-390-LTX/489155.com@JUR-390-LTX.mp4", "dest": "/115open/media/9KG/9KG_input/JP/JUR-390-LTX.mp4", "detail": ""},
+            {"time": "2026-12-14 12:00:02", "action": "SKIP_EXISTS", "zone": "JP:JP", "src": "/115open/云下载/9KG/JP/PRED-905-LTX/4k688.com@PRED-905-LTX.mp4", "dest": "/115open/media/9KG/9KG_input/JP/PRED-905-LTX.mp4", "detail": ""},
+            {"time": "2026-12-14 08:00:02", "action": "SKIP_EXISTS", "zone": "JP:JP", "src": "/115open/云下载/9KG/JP/PRED-905-LTX/4k688.com@PRED-905-LTX.mp4", "dest": "/115open/media/9KG/9KG_input/JP/PRED-905-LTX.mp4", "detail": ""},
+        ]
+        store = {
+            "organize_audit": legacy_audit,
+            "last_organize_summary": {"time": "2026-12-14 15:32:19", "dry_run": False, "moved": 1, "exists": 1, "quarantined": 0, "errors": 0},
+        }
+        page = plugin.get_page()
+        panel = page[0]["content"][0]["content"][0]["content"][0]
+        title_texts = _collect_texts(panel["content"][0])
+        self.assertIn("已转移 1", title_texts)
+        self.assertIn("滞留撞名 1", title_texts)
+
+        tbody_rows = panel["content"][1]["content"][0]["content"][1]["content"]
+        self.assertEqual(len(tbody_rows), 2)
+        row0_texts = _collect_texts(tbody_rows[0])
+        row1_texts = _collect_texts(tbody_rows[1])
+        self.assertIn("已清洗转移", row0_texts)
+        self.assertIn("JUR-390-LTX.mp4", row0_texts)
+        self.assertIn("顺带清杂 1 项 · 清空目录 1 个", row0_texts)
+        self.assertIn("目标已存在", row1_texts)
+        self.assertIn("PRED-905-LTX.mp4", row1_texts)
+        self.assertTrue(any("已连续跳过 3 次" in t for t in row1_texts))
+        self.assertNotIn("清理残留空文件夹", " ".join(row0_texts + row1_texts))
 
 
 if __name__ == "__main__":

@@ -139,7 +139,7 @@ class CloudOrganizer:
                     stats.cleaned_dirs += 1
                     act = "DRY_DEL_EMPTY_DIR" if dry_run else "DEL_EMPTY_DIR"
                     self._log(f"[Organizer] {act} {dir_path}")
-                    self._record_event(stats, act, rule.name, dir_path, detail="清理残留空文件夹")
+                    self._record_event(stats, act, rule.name, dir_path)
             except Exception as exc:
                 stats.errors += 1
                 self._log(f"[Organizer] ERR_EMPTY_DIR {dir_path}: {exc}")
@@ -153,7 +153,10 @@ class CloudOrganizer:
             self._log(f"[Organizer] Staging dir not found, skipping: {rule.cloud_staging}")
             return stats
 
-        for row in list(self._walk(rule.cloud_staging)):
+        rows = list(self._walk(rule.cloud_staging))
+        # Process largest videos first so real multi-GB features claim target slots before smaller clips
+        rows.sort(key=lambda r: (-(int(r.get("size") or 0)), str(r.get("path") or "")))
+        for row in rows:
             try:
                 self._process_file(rule, row, dry_run, stats)
             except Exception as exc:
@@ -170,18 +173,15 @@ class CloudOrganizer:
         ext = PurePosixPath(name).suffix.lower()
         parents = self._relative_parents(rule.cloud_staging, src)
 
-        parsed = parse_code(name, rule.region)
-        if not parsed:
-            for parent_name in reversed(parents):
-                parsed = parent_is_code_folder(parent_name, rule.region, self.extra_keep_tokens)
-                if parsed:
-                    break
+        parsed_from_name = parse_code(name, rule.region)
 
+        # Evaluate junk/small-ad rules using the file's OWN parsed code so a tiny ad
+        # sitting inside a code-named folder cannot borrow the folder's code to bypass <40MB filtering.
         if is_junk_file(
             name,
             ext,
             row.get("size", 0),
-            parsed,
+            parsed_from_name,
             region=rule.region,
             small_ad_mb=self.small_ad_mb,
             extra_junk_keywords=self.extra_junk_keywords,
@@ -196,6 +196,13 @@ class CloudOrganizer:
         if ext not in VIDEO_EXT:
             stats.skipped += 1
             return
+
+        parsed = parsed_from_name
+        if not parsed:
+            for parent_name in reversed(parents):
+                parsed = parent_is_code_folder(parent_name, rule.region, self.extra_keep_tokens)
+                if parsed:
+                    break
 
         target_name: Optional[str] = None
         if parsed:

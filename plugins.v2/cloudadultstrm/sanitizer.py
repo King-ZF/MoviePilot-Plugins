@@ -45,11 +45,15 @@ EN_SUB_RE = re.compile(
 EN_VALID_RE = re.compile(r"[A-Za-z]{2,}")
 BRACKET_RE = re.compile(r"^[\(\[【].*?[\)\]】]")
 TRAIL_BRACKET_RE = re.compile(r"[\(\[【][^()\[\]【】]*[\)\]】]$")
-DEFAULT_JUNK_PATTERN = r"直播|信誉|社.?[區区].?[最最]?新|情報|情报|广告|廣告|telegram|加微信|qq群"
+DEFAULT_JUNK_PATTERN = (
+    r"直播|信誉|社.?[區区].?[最最]?新|情報|情报|广告|廣告|telegram|加微信|qq群"
+    r"|游戏大全|18\+游戏|H版|成人游戏|成人手游|色情游戏|996gg"
+)
 DEFAULT_EXTRA_JUNK_KEYWORDS = (
     "裸聊,菠菜,博彩,棋牌,赌场,澳门,葡京,威尼斯人,太阳城,百家乐,体育投注,"
     "防失联,防走丢,不迷路,最新地址,最新位址,永久域名,回家地址,发布页,"
-    "聚合全网,聚合全網,福利导航,免费看片,下载APP,同城约炮,宣传片,电报群"
+    "聚合全网,聚合全網,福利导航,免费看片,下载APP,同城约炮,宣传片,电报群,"
+    "游戏大全,18+游戏,H版,成人游戏,成人手游,色情游戏,美女直播,996gg"
 )
 VIDEO_AD_MAX_BYTES = 200 * 1024 * 1024  # Videos >= 200MB are never auto-deleted by ad keywords
 
