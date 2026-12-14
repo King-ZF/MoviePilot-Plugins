@@ -1720,6 +1720,111 @@ class TestPluginV217Dashboard(unittest.TestCase):
             for dp in dry_panels:
                 self.assertIn("演练", _collect_texts(dp["content"][0]))
 
+    def test_v2110_daily_header_code_previews(self):
+        from cloudadultstrm.ltx_upgrader import LtxUpgradeStore
+
+        def _collect_nodes_with_title(node):
+            out = []
+            if isinstance(node, dict):
+                if node.get("text"):
+                    out.append((str(node["text"]), (node.get("props") or {}).get("title", "")))
+                for child in node.get("content") or []:
+                    out.extend(_collect_nodes_with_title(child))
+            elif isinstance(node, list):
+                for item in node:
+                    out.extend(_collect_nodes_with_title(item))
+            return out
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = CloudAdultStrm()
+            plugin.init_plugin({"enabled": True, "delete_dry_run": False})
+            store = LtxUpgradeStore(Path(tmp) / "ltx.db")
+            store.upsert(
+                code="MIDA-111", zone_name="JP:JP", reason="censored",
+                status="SUBMITTED", old_library_path="/tmp/MIDA-111.strm",
+                submitted_at="2026-12-12 08:15:00", detail="在途",
+            )
+            store.upsert(
+                code="SONE-500", zone_name="JP:JP", reason="old_crack",
+                status="COMPLETED", old_library_path="/tmp/SONE-500.strm",
+                completed_at="2026-12-12 09:20:00", detail="完成",
+            )
+            plugin._ltx_store = store
+
+            # 8 unique JP moves on 2026-12-14 -> must truncate to 6 + "+2" with full tooltip;
+            # 1 EN movie on 2026-12-13 -> must fall back to clean truncated EN stem!
+            codes = ["PBD-533", "PPPE-461", "PRED-905", "MIKR-139", "JUR-390", "JUQ-066", "ABF-406", "IPZZ-997"]
+            org_audit = [
+                {
+                    "time": f"2026-12-14 16:{10 + i:02d}:00",
+                    "action": "MOVE_OK",
+                    "zone": "JP:JP",
+                    "src": f"/115open/云下载/9KG/JP/{c}.mp4",
+                    "dest": f"/115open/media/9KG/9KG_input/JP/{c}-LTX.mp4",
+                    "detail": "",
+                }
+                for i, c in enumerate(codes)
+            ] + [
+                {
+                    "time": "2026-12-13 10:00:00",
+                    "action": "MOVE_OK",
+                    "zone": "EN:EN",
+                    "src": "/115open/云下载/9KG/EN/EvilAngel.26.09.18.My.Fantasy.With.Rocco.Scene.02-C.mp4",
+                    "dest": "/115open/media/9KG/9KG_input/EN/EvilAngel.26.09.18.My.Fantasy.With.Rocco.Scene.02-C.mp4",
+                    "detail": "",
+                }
+            ]
+            del_audit = [
+                {
+                    "time": "2026-12-14 02:24:14", "status": "DELETE_OK", "zone": "JP:JP",
+                    "library_path": "/lib/JP/SGKI/SGKI-108 女优 2026/SGKI-108.strm",
+                    "cloud_path": "/115open/media/9KG/9KG_input/JP/SGKI-108.mp4",
+                    "cloud_size": 4 * (1024 ** 3),
+                },
+                {
+                    "time": "2026-12-14 02:20:00", "status": "SKIP_INBOX_GONE", "zone": "JP:JP",
+                    "library_path": "/lib/JP/SKIP/SKIP-999 女优/SKIP-999.strm",
+                },
+                {
+                    "time": "2026-12-11 15:00:00", "status": "SKIP_NO_INDEX", "zone": "JP:JP",
+                    "library_path": "/lib/JP/JUR/JUR-205 女优 2025/JUR-205-C.strm",
+                },
+            ]
+
+            data_map = {
+                "delete_audit": del_audit,
+                "organize_audit": org_audit,
+                "last_organize_summary": {"time": "2026-12-14 16:20:00", "dry_run": False, "moved": 9, "exists": 0},
+                "last_ltx_summary": {"time": "2026-12-12 09:20:00", "dry_run": False},
+            }
+            plugin.get_data = lambda k: data_map.get(k)
+
+            page = plugin.get_page()
+            panels = page[0]["content"][0]["content"][0]["content"]
+
+            # Panel 1 (Delete): Day 2026-12-14 prioritizes actual delete SGKI-108 over SKIP-999; Day 2026-12-11 falls back to JUR-205
+            del_day0_header = _collect_nodes_with_title(panels[0]["content"][1]["content"][0]["content"][0]["content"][0])
+            del_day0_texts = [t for t, _ in del_day0_header]
+            self.assertIn("SGKI-108", del_day0_texts)
+            self.assertNotIn("SKIP-999", " ".join(del_day0_texts))
+            del_day1_texts = [t for t, _ in _collect_nodes_with_title(panels[0]["content"][1]["content"][0]["content"][1]["content"][0])]
+            self.assertIn("JUR-205", del_day1_texts)
+
+            # Panel 2 (Organize): Day 2026-12-14 truncates 8 -> 6 + "+2" with full list in title; Day 2026-12-13 shows clean EN stem
+            org_day0_header = _collect_nodes_with_title(panels[1]["content"][1]["content"][0]["content"][0]["content"][0])
+            preview_pairs = [(t, ttl) for t, ttl in org_day0_header if "+2" in t]
+            self.assertEqual(len(preview_pairs), 1)
+            self.assertEqual(preview_pairs[0][0], "PBD-533 · PPPE-461 · PRED-905 · MIKR-139 · JUR-390 · JUQ-066 +2")
+            self.assertIn("ABF-406", preview_pairs[0][1])
+            self.assertIn("IPZZ-997", preview_pairs[0][1])
+
+            org_day1_texts = [t for t, _ in _collect_nodes_with_title(panels[1]["content"][1]["content"][0]["content"][1]["content"][0])]
+            self.assertTrue(any(t.startswith("EvilAngel.26.09.18.M") and t.endswith("…") for t in org_day1_texts))
+
+            # Panel 3 (LTX): Day 2026-12-12 header shows SONE-500 · MIDA-111
+            ltx_day0_texts = [t for t, _ in _collect_nodes_with_title(panels[2]["content"][1]["content"][0]["content"][0]["content"][0])]
+            self.assertIn("SONE-500 · MIDA-111", ltx_day0_texts)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -63,7 +63,7 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端清洗转移、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
     plugin_icon = "https://raw.githubusercontent.com/ZACKLZ/MoviePilot-Plugins/main/icons/CloudAdultStrm.png?v=2"
-    plugin_version = "2.1.9"
+    plugin_version = "2.1.10"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -2048,6 +2048,57 @@ class CloudAdultStrm(_PluginBase):
             ordered_days.append("未知日期")
         return [(d, buckets[d]) for d in ordered_days]
 
+    @staticmethod
+    def _extract_record_code_label(*candidates: str, zone: str = "") -> str:
+        """Extract concise movie code (or truncated clean stem for EN/free CN) from path/title candidates."""
+        raw_region = (zone.split(":", 1)[0] if ":" in zone else zone).strip().upper()
+        region = raw_region if raw_region in ("JP", "EN", "CN", "GENERIC") else "GENERIC"
+        media_exts = {
+            ".strm", ".mp4", ".mkv", ".avi", ".wmv", ".mov", ".m4v",
+            ".ts", ".m2ts", ".iso", ".flv", ".webm", ".vob", ".mpg", ".mpeg", ".nfo",
+        }
+        non_empty: List[str] = []
+        for cand in candidates:
+            s = str(cand or "").strip()
+            if not s:
+                continue
+            non_empty.append(s)
+            p = PurePosixPath(s.replace("\\", "/"))
+            for token in (p.name, p.parent.name, s):
+                if token and token not in ("/", "."):
+                    code = parse_code(token, region)
+                    if code:
+                        return code
+
+        for s in non_empty:
+            p = PurePosixPath(s.replace("\\", "/"))
+            stem = p.stem if p.suffix.lower() in media_exts else p.name
+            stem = (stem or s).strip()
+            if stem:
+                return f"{stem[:20]}…" if len(stem) > 22 else stem
+        return ""
+
+    @staticmethod
+    def _format_day_code_preview(labels: List[str], max_items: int = 6) -> Tuple[str, str]:
+        """Deduplicate per-day movie codes/labels and format compact preview + full tooltip."""
+        deduped: List[str] = []
+        seen: set = set()
+        for raw in labels:
+            lbl = str(raw or "").strip()
+            if not lbl:
+                continue
+            key = lbl.upper()
+            if key not in seen:
+                seen.add(key)
+                deduped.append(lbl)
+        if not deduped:
+            return "", ""
+        full_text = " · ".join(deduped)
+        if len(deduped) <= max_items:
+            return full_text, full_text
+        head = " · ".join(deduped[:max_items])
+        return f"{head} +{len(deduped) - max_items}", full_text
+
     @classmethod
     def _build_daily_history_panel(
         cls,
@@ -2056,7 +2107,7 @@ class CloudAdultStrm(_PluginBase):
         chips: List[dict],
         latest_time: str,
         headers: List[str],
-        day_entries: List[Tuple[str, List[dict], List[dict]]],
+        day_entries: List[Tuple[str, List[dict], Tuple[str, str], List[dict]]],
         empty_text: str,
         total_days: int = 0,
     ) -> dict:
@@ -2076,7 +2127,28 @@ class CloudAdultStrm(_PluginBase):
 
         if day_entries:
             day_panels: List[dict] = []
-            for day_str, day_chips, day_rows in day_entries:
+            for day_str, day_chips, day_preview, day_rows in day_entries:
+                preview_text, preview_tooltip = day_preview
+                day_title_items: List[dict] = [
+                    {
+                        "component": "span",
+                        "props": {"class": "text-body-2 font-weight-medium me-1"},
+                        "text": day_str,
+                    },
+                    *day_chips,
+                ]
+                if preview_text:
+                    day_title_items.append(
+                        {
+                            "component": "span",
+                            "props": {
+                                "class": "text-caption text-medium-emphasis ms-1 text-truncate",
+                                "style": "max-width: 65%;",
+                                "title": preview_tooltip or preview_text,
+                            },
+                            "text": preview_text,
+                        }
+                    )
                 day_panels.append(
                     {
                         "component": "VExpansionPanel",
@@ -2087,15 +2159,11 @@ class CloudAdultStrm(_PluginBase):
                                 "content": [
                                     {
                                         "component": "div",
-                                        "props": {"class": "d-flex align-center flex-wrap ga-2 w-100 pe-2"},
-                                        "content": [
-                                            {
-                                                "component": "span",
-                                                "props": {"class": "text-body-2 font-weight-medium me-1"},
-                                                "text": day_str,
-                                            },
-                                            *day_chips,
-                                        ],
+                                        "props": {
+                                            "class": "d-flex align-center flex-wrap ga-2 w-100 pe-2",
+                                            "style": "min-width: 0;",
+                                        },
+                                        "content": day_title_items,
                                     }
                                 ],
                             },
@@ -2251,9 +2319,23 @@ class CloudAdultStrm(_PluginBase):
         if del_audit:
             del_chips = self._build_delete_stat_chips(del_audit, dry_run=bool(self._delete_dry_run))
             del_day_groups = self._group_records_by_day(del_audit, lambda r: r.get("time", ""))
-            del_day_entries: List[Tuple[str, List[dict], List[dict]]] = []
+            del_day_entries: List[Tuple[str, List[dict], Tuple[str, str], List[dict]]] = []
             for day_str, recs in del_day_groups[:MAX_DAILY_GROUPS]:
                 day_chips = self._build_delete_stat_chips(recs, dry_run=False)
+                primary_del_recs = [
+                    r for r in recs if r.get("status") in ("DELETE_OK", "DELETE_INBOX_ONLY", "DRY_DELETE")
+                ] or recs
+                del_preview = self._format_day_code_preview(
+                    [
+                        self._extract_record_code_label(
+                            r.get("item_name", ""),
+                            r.get("cloud_path", ""),
+                            r.get("library_path", ""),
+                            zone=r.get("zone", ""),
+                        )
+                        for r in primary_del_recs
+                    ]
+                )
                 day_rows = []
                 for rec in recs:
                     raw_st = rec.get("status", "")
@@ -2274,7 +2356,7 @@ class CloudAdultStrm(_PluginBase):
                             ],
                         }
                     )
-                del_day_entries.append((day_str, day_chips, day_rows))
+                del_day_entries.append((day_str, day_chips, del_preview, day_rows))
 
             history_panels.append(
                 self._build_daily_history_panel(
@@ -2315,9 +2397,24 @@ class CloudAdultStrm(_PluginBase):
                 exists_override=org_exists,
             )
             org_day_groups = self._group_records_by_day(display_org, lambda r: r.get("time", ""))
-            org_day_entries: List[Tuple[str, List[dict], List[dict]]] = []
+            org_day_entries: List[Tuple[str, List[dict], Tuple[str, str], List[dict]]] = []
             for day_str, recs in org_day_groups[:MAX_DAILY_GROUPS]:
                 day_chips = self._build_organize_stat_chips(recs, dry_run=False, exists_override=None)
+                primary_org_recs = [
+                    r for r in recs if r.get("action") in ("MOVE_OK", "MOVED", "DRY_MOVE")
+                ] or [
+                    r for r in recs if r.get("action") not in ("CLEAN_SUMMARY", "DRY_CLEAN_SUMMARY")
+                ]
+                org_preview = self._format_day_code_preview(
+                    [
+                        self._extract_record_code_label(
+                            r.get("dest", ""),
+                            r.get("src", ""),
+                            zone=r.get("zone", ""),
+                        )
+                        for r in primary_org_recs
+                    ]
+                )
                 day_rows = []
                 for rec in recs:
                     raw_act = rec.get("action", "")
@@ -2338,7 +2435,7 @@ class CloudAdultStrm(_PluginBase):
                             ],
                         }
                     )
-                org_day_entries.append((day_str, day_chips, day_rows))
+                org_day_entries.append((day_str, day_chips, org_preview, day_rows))
 
             org_latest = self._short_time(last_org.get("time") or (display_org[0].get("time") if display_org else ""))
             history_panels.append(
@@ -2371,13 +2468,16 @@ class CloudAdultStrm(_PluginBase):
                 dry_run=bool(last_ltx.get("dry_run", False)) if last_ltx else False,
             )
             ltx_day_groups = self._group_records_by_day(ltx_rows_data, self._ltx_record_time)
-            ltx_day_entries: List[Tuple[str, List[dict], List[dict]]] = []
+            ltx_day_entries: List[Tuple[str, List[dict], Tuple[str, str], List[dict]]] = []
             for day_str, recs in ltx_day_groups[:MAX_DAILY_GROUPS]:
                 day_counts: Dict[str, int] = {}
                 for r in recs:
                     st_k = str(r.get("status") or "")
                     day_counts[st_k] = day_counts.get(st_k, 0) + 1
                 day_chips = self._build_ltx_stat_chips(day_counts, dry_run=False)
+                ltx_preview = self._format_day_code_preview(
+                    [str(r.get("code") or "").strip() for r in recs if r.get("code")]
+                )
                 day_rows = []
                 for rec in recs:
                     st_label, st_color = ltx_status_map.get(rec.get("status", ""), (rec.get("status", ""), "default"))
@@ -2393,7 +2493,7 @@ class CloudAdultStrm(_PluginBase):
                             ],
                         }
                     )
-                ltx_day_entries.append((day_str, day_chips, day_rows))
+                ltx_day_entries.append((day_str, day_chips, ltx_preview, day_rows))
 
             ltx_latest = self._short_time(
                 last_ltx.get("time") or (self._ltx_record_time(ltx_rows_data[0]) if ltx_rows_data else "")
