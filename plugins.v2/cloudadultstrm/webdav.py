@@ -182,21 +182,27 @@ class WebDAVClient:
             raise WebDAVError(f"MOVE destination unreadable: {src} -> {dest}")
         return True
 
-    def delete_file(self, path: str, dry_run: bool = False) -> bool:
-        """Delete a single non-directory file. Hard-refuses if target is a directory."""
+    def delete_file_with_size(self, path: str, dry_run: bool = False) -> Tuple[bool, int]:
+        """Delete a single non-directory file and return (deleted, file_size_bytes)."""
         info = self.stat(path)
         if info is None:
-            return False
+            return False, 0
         if info.get("is_dir"):
             raise WebDAVError(f"SAFETY REFUSAL: attempted directory DELETE on {path}")
+        size = int(info.get("size") or 0)
         if dry_run:
-            return True
+            return True, size
         status, _ = self.request("DELETE", path)
         if status not in (200, 202, 204):
             raise WebDAVError(f"DELETE failed HTTP {status}: {path}")
         if self.sleep_sec:
             time.sleep(self.sleep_sec)
-        return True
+        return True, size
+
+    def delete_file(self, path: str, dry_run: bool = False) -> bool:
+        """Delete a single non-directory file. Hard-refuses if target is a directory."""
+        deleted, _ = self.delete_file_with_size(path, dry_run=dry_run)
+        return deleted
 
     def delete_empty_dir(self, path: str, allowed_root: str, dry_run: bool = False) -> bool:
         """Delete a verified-empty subdirectory strictly inside allowed_root.

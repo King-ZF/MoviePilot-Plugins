@@ -5,7 +5,7 @@
 # CloudAdultStrm — 115 成人 STRM 自动化管家
 
 [![MoviePilot](https://img.shields.io/badge/MoviePilot-v3%20%7C%20v2-6366f1)](https://github.com/jxxghp/MoviePilot)
-[![Version](https://img.shields.io/badge/Release-v2.1.5-2563eb)](../../package.v2.json)
+[![Version](https://img.shields.io/badge/Release-v2.1.7-2563eb)](../../package.v2.json)
 [![Zero FUSE](https://img.shields.io/badge/115%20%E6%93%8D%E4%BD%9C-%E9%9B%B6%20FUSE%20%2F%20%E7%BA%AF%20WebDAV-10b981)](#核心整理范式对比传统本地链路-vs-全云端零落地链路)
 [![Safety](https://img.shields.io/badge/%E5%AE%89%E5%85%A8%E6%9C%BA%E5%88%B6-4%E9%87%8D%E6%8A%A4%E6%A0%8F%20%2B%20%E5%85%88%E7%AB%8B%E5%90%8E%E7%A0%B4-f59e0b)](#四重删片防误删护栏)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](../../LICENSE)
@@ -221,7 +221,7 @@ Emby / Jellyfin 容器侧：
 
 ## 常见问题 FAQ
 
-- **Q：我在 Emby 删了一部早期老片，看板显示「未删115·老库片源」，正常吗？**  
+- **Q：我在 Emby 删了一部早期老片，看板显示「跳过无硬链strm」，正常吗？**  
   A：完全正常。本插件只对经由硬链体系入库的片源执行云端删片；早期直存老库片源会自动避让，留给你原有的 OneStrm 等老库联动删机制处理，避免两边打架或误删。
 - **Q：下载遇到新的广告视频/杂文件怎么屏蔽？**  
   A：在「云端清洗转移 → 屏蔽的广告关键词」追加关键词（逗号分隔）即可；内置 `>= 200MB` 正片保护盾，绝不误删正片。

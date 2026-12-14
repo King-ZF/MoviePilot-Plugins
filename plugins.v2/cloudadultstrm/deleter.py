@@ -210,7 +210,7 @@ class SafeCloudDeleter:
         if not self._check_circuit_breaker():
             with self._lock:
                 self._in_flight.discard(local_lib_path)
-            rec = self._make_record("CIRCUIT_BREAKER", rule.name, local_lib_path, detail=f"{self.breaker_window_seconds} 秒内删片超过 {self.breaker_max_events} 部，已自动熔断暂停")
+            rec = self._make_record("CIRCUIT_BREAKER", rule.name, local_lib_path, detail=f"{self.breaker_window_seconds} 秒内删片超过 {self.breaker_max_events} 部，已自动熔断暂停", item_name=item_name)
             self._log(f"[Deleter] CIRCUIT_BREAKER tripped on {local_lib_path}")
             self._audit(rec)
             trigger_target = item_name or local_lib_path
@@ -251,8 +251,10 @@ class SafeCloudDeleter:
         inbox_path: str = "",
         cloud_path: str = "",
         detail: str = "",
+        item_name: str = "",
+        cloud_size: int = 0,
     ) -> dict:
-        return {
+        rec: dict = {
             "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "status": status,
             "zone": zone,
@@ -261,6 +263,11 @@ class SafeCloudDeleter:
             "cloud_path": cloud_path,
             "detail": detail,
         }
+        if item_name:
+            rec["item_name"] = item_name
+        if int(cloud_size or 0) > 0:
+            rec["cloud_size"] = int(cloud_size)
+        return rec
 
     def _process_after_cooldown(self, rule: ZoneRule, local_lib_path: str, item_name: str) -> dict:
         try:
@@ -270,7 +277,7 @@ class SafeCloudDeleter:
             lib_p = Path(local_lib_path)
             # Guard 1: confirm library file is actually gone
             if lib_p.exists():
-                rec = self._make_record("SKIP_STILL_EXISTS", rule.name, local_lib_path, detail="冷却结束后成品库 STRM 仍存在，已跳过")
+                rec = self._make_record("SKIP_STILL_EXISTS", rule.name, local_lib_path, detail="冷却结束后成品库 STRM 仍存在，已跳过", item_name=item_name)
                 self._log(f"[Deleter] SKIP_STILL_EXISTS {local_lib_path}")
                 self._audit(rec)
                 return rec
@@ -291,6 +298,7 @@ class SafeCloudDeleter:
                                 rule.name,
                                 local_lib_path,
                                 detail=f"已交由 LTX 洗版模块自动验收并清理旧版：{matched_strms[0].name}",
+                                item_name=item_name,
                             )
                     except Exception as exc:
                         self._log(f"[Deleter] wash handoff error for {local_lib_path}: {exc}")
@@ -300,6 +308,7 @@ class SafeCloudDeleter:
                     rule.name,
                     local_lib_path,
                     detail=f"{scope_hint}已存在新版 STRM（洗版/换源保护，未删 115）：{matched_strms[0].name}",
+                    item_name=item_name,
                 )
                 suffix = " (cross-folder)" if is_cross else ""
                 self._log(f"[Deleter] SKIP_WASH_SIBLING{suffix} {local_lib_path}")
@@ -317,10 +326,11 @@ class SafeCloudDeleter:
                                 rule.name,
                                 local_lib_path,
                                 detail="检测到洗版回收记录，已交由 LTX 洗版模块自动验收清理",
+                                item_name=item_name,
                             )
                     except Exception as exc:
                         self._log(f"[Deleter] wash recycle handoff error for {local_lib_path}: {exc}")
-                rec = self._make_record("SKIP_WASH_RECYCLE", rule.name, local_lib_path, detail="检测到近期洗版回收记录（保护不删 115）")
+                rec = self._make_record("SKIP_WASH_RECYCLE", rule.name, local_lib_path, detail="检测到近期洗版回收记录（保护不删 115）", item_name=item_name)
                 self._log(f"[Deleter] SKIP_WASH_RECYCLE {local_lib_path}")
                 self._audit(rec)
                 return rec
@@ -330,7 +340,7 @@ class SafeCloudDeleter:
             if not entry:
                 entry = self._fallback_find_unlinked_inbox(rule, lib_p)
             if not entry:
-                rec = self._make_record("SKIP_NO_INDEX", rule.name, local_lib_path, detail="未命中硬链索引（可能为老库直存片源），已跳过")
+                rec = self._make_record("SKIP_NO_INDEX", rule.name, local_lib_path, detail="无硬链索引，安全跳过", item_name=item_name)
                 self._log(f"[Deleter] SKIP_NO_INDEX {local_lib_path}")
                 self._audit(rec)
                 return rec
@@ -338,14 +348,14 @@ class SafeCloudDeleter:
             inbox_p = Path(entry["inbox_path"])
             if not inbox_p.is_file():
                 self.index.remove_by_library_path(local_lib_path)
-                rec = self._make_record("SKIP_INBOX_GONE", rule.name, local_lib_path, inbox_path=str(inbox_p), detail="本地原 STRM 已不存在")
+                rec = self._make_record("SKIP_INBOX_GONE", rule.name, local_lib_path, inbox_path=str(inbox_p), detail="本地原 STRM 已不存在", item_name=item_name)
                 self._audit(rec)
                 return rec
 
             # Guard 3: Hardlink uniqueness check (st_nlink MUST be 1)
             nlink = inbox_p.stat().st_nlink
             if nlink != 1:
-                rec = self._make_record("SKIP_STILL_LINKED", rule.name, local_lib_path, inbox_path=str(inbox_p), detail=f"本地原 STRM 仍存在其他硬链（硬链数={nlink}），安全跳过")
+                rec = self._make_record("SKIP_STILL_LINKED", rule.name, local_lib_path, inbox_path=str(inbox_p), detail=f"本地原 STRM 仍存在其他硬链（硬链数={nlink}），安全跳过", item_name=item_name)
                 self._log(f"[Deleter] SKIP_STILL_LINKED {inbox_p} nlink={nlink}")
                 self._audit(rec)
                 return rec
@@ -360,13 +370,13 @@ class SafeCloudDeleter:
             # Guard 4: Strict containment inside rule.cloud_inbox
             cloud_inbox_prefix = "/" + rule.cloud_inbox.strip("/") + "/"
             if not cloud_path or not cloud_path.startswith(cloud_inbox_prefix):
-                rec = self._make_record("SKIP_PATH_OUTSIDE", rule.name, local_lib_path, inbox_path=str(inbox_p), cloud_path=str(cloud_path or ""), detail="解析出的 115 路径不在待刮削目录范围内，已安全拦截")
+                rec = self._make_record("SKIP_PATH_OUTSIDE", rule.name, local_lib_path, inbox_path=str(inbox_p), cloud_path=str(cloud_path or ""), detail="解析出的 115 路径不在待刮削目录范围内，已安全拦截", item_name=item_name)
                 self._log(f"[Deleter] SKIP_PATH_OUTSIDE {cloud_path}")
                 self._audit(rec)
                 return rec
 
             if self.dry_run:
-                rec = self._make_record("DRY_DELETE", rule.name, local_lib_path, inbox_path=str(inbox_p), cloud_path=cloud_path, detail="演练模式：已精准匹配 115 源文件与本地硬链 STRM（未执行真实删除）")
+                rec = self._make_record("DRY_DELETE", rule.name, local_lib_path, inbox_path=str(inbox_p), cloud_path=cloud_path, detail="演练模式：已精准匹配 115 源文件与本地硬链 STRM（未执行真实删除）", item_name=item_name)
                 self._log(f"[Deleter] DRY_DELETE cloud={cloud_path} inbox={inbox_p}")
                 self._audit(rec)
                 movie_title = item_name or lib_p.stem
@@ -390,12 +400,16 @@ class SafeCloudDeleter:
                 return rec
 
             if not self.dav:
-                rec = self._make_record("ERR_NO_WEBDAV", rule.name, local_lib_path, inbox_path=str(inbox_p), cloud_path=cloud_path, detail="未配置 CD2 WebDAV 连接信息")
+                rec = self._make_record("ERR_NO_WEBDAV", rule.name, local_lib_path, inbox_path=str(inbox_p), cloud_path=cloud_path, detail="未配置 CD2 WebDAV 连接信息", item_name=item_name)
                 self._audit(rec)
                 return rec
 
             # Execute single-file WebDAV DELETE (webdav.delete_file hard-refuses directories!)
-            cloud_deleted = self.dav.delete_file(cloud_path, dry_run=False)
+            cloud_size = 0
+            if hasattr(self.dav, "delete_file_with_size"):
+                cloud_deleted, cloud_size = self.dav.delete_file_with_size(cloud_path, dry_run=False)
+            else:
+                cloud_deleted = self.dav.delete_file(cloud_path, dry_run=False)
             try:
                 os.unlink(inbox_p)
             except FileNotFoundError:
@@ -404,7 +418,7 @@ class SafeCloudDeleter:
 
             status = "DELETE_OK" if cloud_deleted else "DELETE_INBOX_ONLY"
             detail = "已同步删除 115 云端源文件，并清理本地原 STRM 文件" if cloud_deleted else "115 网盘里已没有该视频，已顺手清掉本地残留的 STRM 文件"
-            rec = self._make_record(status, rule.name, local_lib_path, inbox_path=str(inbox_p), cloud_path=cloud_path, detail=detail)
+            rec = self._make_record(status, rule.name, local_lib_path, inbox_path=str(inbox_p), cloud_path=cloud_path, detail=detail, item_name=item_name, cloud_size=cloud_size)
             self._log(f"[Deleter] {status} cloud={cloud_path} inbox={inbox_p}")
             self._audit(rec)
             movie_title = item_name or lib_p.stem
@@ -427,7 +441,7 @@ class SafeCloudDeleter:
             )
             return rec
         except Exception as exc:
-            rec = self._make_record("ERROR", rule.name, local_lib_path, detail=str(exc))
+            rec = self._make_record("ERROR", rule.name, local_lib_path, detail=str(exc), item_name=item_name)
             self._log(f"[Deleter] ERROR {local_lib_path}: {exc}")
             self._audit(rec)
             return rec

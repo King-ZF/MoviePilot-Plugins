@@ -1223,5 +1223,216 @@ class TestPluginV216Features(unittest.TestCase):
             self.assertIn("• 已删 115：", sent_notifs[1]["text"])
 
 
+class TestPluginV217Dashboard(unittest.TestCase):
+    def test_webdav_delete_file_with_size_and_deleter_records_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            in_dir = root / "in" / "JP"
+            lib_dir = root / "lib" / "JP" / "ABC" / "ABC-888 女优 2026"
+            in_dir.mkdir(parents=True)
+            lib_dir.mkdir(parents=True)
+
+            inbox_strm = in_dir / "ABC-888-LTX.strm"
+            cloud_path = "/115open/media/adult/inbox/JP/ABC-888-LTX.mp4"
+            inbox_strm.write_text(f"http://127.0.0.1:18003/?pickcode=x&sha1=1{cloud_path}", encoding="utf-8")
+            lib_strm = lib_dir / "ABC-888-LTX破解.strm"
+            os.link(inbox_strm, lib_strm)
+
+            rule = ZoneRule(
+                "/115open/云下载/adult/JP",
+                "/115open/media/adult/inbox/JP",
+                str(in_dir),
+                str(root / "lib" / "JP"),
+                "/115media/adult/JP",
+                "JP",
+            )
+            idx = InodeIndex(root / "inode.db")
+            idx.rebuild([rule])
+            dav = FakeDAV({cloud_path: {"is_dir": False, "size": 4_294_967_296}})
+
+            # Test delete_file_with_size directly on dry_run and missing file
+            ok_dry, sz_dry = dav.delete_file_with_size(cloud_path, dry_run=True)
+            self.assertTrue(ok_dry)
+            self.assertEqual(sz_dry, 4_294_967_296)
+            self.assertEqual(dav.delete_file_with_size("/115open/nonexistent.mp4"), (False, 0))
+
+            audits = []
+            deleter = SafeCloudDeleter(
+                rules=[rule], index=idx, dav=dav, dry_run=False,
+                cooldown_seconds=0, audit_fn=lambda rec: audits.append(rec),
+            )
+            lib_strm.unlink()
+            res = deleter.handle_delete_event(
+                "/115media/adult/JP/ABC/ABC-888 女优 2026/ABC-888-LTX破解.strm",
+                item_name="ABC-888 标题",
+                async_run=False,
+            )
+            self.assertEqual(res["status"], "DELETE_OK")
+            self.assertEqual(res["item_name"], "ABC-888 标题")
+            self.assertEqual(res["cloud_size"], 4_294_967_296)
+            self.assertEqual(len(audits), 1)
+            self.assertNotIn(cloud_path, dav.tree)
+
+    def test_v217_collapsible_history_panels_and_clean_delete_display(self):
+        from cloudadultstrm.ltx_upgrader import LtxUpgradeStore
+
+        def _collect_texts(node):
+            out = []
+            if isinstance(node, dict):
+                if node.get("text"):
+                    out.append(str(node["text"]))
+                for child in node.get("content") or []:
+                    out.extend(_collect_texts(child))
+            elif isinstance(node, list):
+                for item in node:
+                    out.extend(_collect_texts(item))
+            return out
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = CloudAdultStrm()
+            plugin.init_plugin({"enabled": True})
+            store = LtxUpgradeStore(Path(tmp) / "ltx.db")
+            store.upsert(
+                code="SSIS-001", zone_name="JP:JP", reason="censored",
+                status="COMPLETED", old_library_path="/tmp/SSIS-001.strm", detail="已清洗",
+            )
+            plugin._ltx_store = store
+
+            store_data = {
+                "last_health_report": {
+                    "checked_at": "2026-12-14 14:00:00",
+                    "indexed_links": 120,
+                    "total_issues": 0,
+                    "zones": [
+                        {
+                            "zone": "JP:JP", "lib_total": 100, "inbox_total": 80,
+                            "inbox_unlinked": 0, "missing_nfo": 0, "bad_xml": 0, "missing_poster": 0,
+                        }
+                    ],
+                },
+                "delete_audit": [
+                    {
+                        "time": "2026-12-14 02:24:14",
+                        "status": "DELETE_OK",
+                        "zone": "JP:JP",
+                        "library_path": "/资源下载/onestrm/media/9KG/JP/SGKI/SGKI-108 女优 2026/SGKI-108-UC.strm",
+                        "cloud_path": "/115open/media/9KG/9KG_input/JP/SGKI-108-UC.mp4",
+                        "item_name": "SGKI-108 女优 2026",
+                        "cloud_size": int(5.5 * (1024 ** 3)),
+                        "detail": "已同步删除 115 云端源文件，并清理本地原 STRM 文件",
+                    },
+                    {
+                        "time": "2026-12-14 02:20:57",
+                        "status": "DELETE_OK",
+                        "zone": "JP:JP",
+                        # Legacy record without item_name / cloud_size
+                        "library_path": "",
+                        "cloud_path": "/115open/media/9KG/9KG_input/JP/CJOD-124-LTX.mp4",
+                        "detail": "已同步删除 115 云端源文件，并清理本地原 STRM 文件",
+                    },
+                    {
+                        "time": "2026-12-11 15:39:11",
+                        "status": "SKIP_NO_INDEX",
+                        "zone": "JP:JP",
+                        "library_path": "/资源下载/onestrm/media/9KG/JP/JUR/JUR-205 めぐり（藤浦めぐ）,大槻响 2025/JUR-205-C.strm",
+                        "detail": "未命中硬链索引（可能为老库直存片源），已跳过",
+                    },
+                    {
+                        "time": "2026-12-09 21:31:10",
+                        "status": "SKIP_WASH_RECYCLE",
+                        "zone": "JP:JP",
+                        "library_path": "/资源下载/onestrm/media/9KG/JP/IPX/IPX-776 田中柠檬 2021/IPX-776-LTX破解-C.strm",
+                        "detail": "检测到近期洗版回收记录（保护不删 115）",
+                    },
+                    {
+                        "time": "2026-12-08 18:59:51",
+                        "status": "DELETE_INBOX_ONLY",
+                        "zone": "CN:CN",
+                        "cloud_path": "/115open/media/9KG/9KG_input/CN/91CM-040.ts",
+                        "detail": "115 网盘里已没有该视频，已顺手清掉本地残留的 STRM 文件",
+                    },
+                ],
+                "last_organize_summary": {
+                    "time": "2026-12-14 01:00:00",
+                    "dry_run": False,
+                    "moved": 2,
+                    "deleted": 1,
+                    "cleaned_dirs": 1,
+                    "quarantined": 0,
+                    "errors": 0,
+                },
+                "organize_audit": [
+                    {
+                        "time": "2026-12-14 01:00:00",
+                        "action": "MOVE_OK",
+                        "zone": "JP:JP",
+                        "src": "/115open/云下载/9KG/JP/dir/SSIS-001.mp4",
+                        "dest": "/115open/media/9KG/9KG_input/JP/SSIS-001.mp4",
+                        "detail": "已移入待刮削目录",
+                    }
+                ],
+                "last_ltx_summary": {"time": "2026-12-13 15:30:00", "dry_run": False},
+            }
+            plugin.get_data = lambda k: store_data.get(k)
+
+            page = plugin.get_page()
+            self.assertEqual(len(page), 2)
+            # Top section: health VAlert + VTable stays expanded
+            self.assertEqual(page[0]["content"][0]["content"][0]["component"], "VAlert")
+            self.assertEqual(page[0]["content"][0]["content"][1]["component"], "VTable")
+
+            # Second section: collapsible VExpansionPanels (collapsed by default)
+            exp = page[1]["content"][0]["content"][0]
+            self.assertEqual(exp["component"], "VExpansionPanels")
+            self.assertTrue(exp["props"].get("multiple"))
+            self.assertNotIn("modelValue", exp["props"])
+            panels = exp["content"]
+            self.assertEqual(len(panels), 3)
+
+            # Panel 1: Emby 删片清 115
+            del_title_texts = _collect_texts(panels[0]["content"][0])
+            self.assertIn("Emby 删片清 115", del_title_texts)
+            self.assertIn("共 5 条", del_title_texts)
+            self.assertIn("已删云端 2", del_title_texts)
+            self.assertIn("清残留 1", del_title_texts)
+            self.assertIn("跳过 2", del_title_texts)
+            self.assertIn("释放 5.50 GB", del_title_texts)
+            self.assertIn("最近 12-14 02:24", del_title_texts)
+
+            del_body_texts = _collect_texts(panels[0]["content"][1])
+            self.assertIn("跳过无硬链strm", del_body_texts)
+            self.assertNotIn("未删115·老库片源", del_body_texts)
+            self.assertNotIn("未命中硬链索引", " ".join(del_body_texts))
+            self.assertNotIn("已同步删除 115 云端源文件", " ".join(del_body_texts))
+            self.assertIn("SGKI-108 女优 2026", del_body_texts)
+            self.assertIn("115：SGKI-108-UC.mp4 · 释放 5.50 GB", del_body_texts)
+            self.assertIn("CJOD-124-LTX.mp4", del_body_texts)
+            self.assertIn("JUR-205 めぐり（藤浦めぐ）,大槻响 2025", del_body_texts)
+            self.assertNotIn("/115open/media/9KG/9KG_input/JP/SGKI-108-UC.mp4", del_body_texts)
+
+            # Panel 2: 云端清洗转移
+            org_title_texts = _collect_texts(panels[1]["content"][0])
+            self.assertIn("云端清洗转移", org_title_texts)
+            self.assertIn("正式", org_title_texts)
+            self.assertIn("转移 2", org_title_texts)
+            self.assertIn("清杂 1", org_title_texts)
+            self.assertIn("清空目录 1", org_title_texts)
+            org_body_texts = _collect_texts(panels[1]["content"][1])
+            self.assertIn("SSIS-001.mp4", org_body_texts)
+            self.assertNotIn("/115open/media/9KG/9KG_input/JP/SSIS-001.mp4", org_body_texts)
+
+            # Panel 3: LTX 破解洗版
+            ltx_title_texts = _collect_texts(panels[2]["content"][0])
+            self.assertIn("LTX 破解洗版", ltx_title_texts)
+            self.assertIn("已完成 1", ltx_title_texts)
+
+            # Empty state still works cleanly
+            plugin.get_data = lambda k: None
+            plugin._ltx_store = None
+            empty_page = plugin.get_page()
+            self.assertEqual(len(empty_page), 1)
+            self.assertIn("暂无运行数据", empty_page[0]["text"])
+
+
 if __name__ == "__main__":
     unittest.main()

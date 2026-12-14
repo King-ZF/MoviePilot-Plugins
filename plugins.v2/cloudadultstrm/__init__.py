@@ -62,7 +62,7 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端清洗转移、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
     plugin_icon = "https://raw.githubusercontent.com/ZACKLZ/MoviePilot-Plugins/main/icons/CloudAdultStrm.png?v=2"
-    plugin_version = "2.1.6"
+    plugin_version = "2.1.7"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -1494,6 +1494,236 @@ class CloudAdultStrm(_PluginBase):
             "run_ltx_now": False,
         }
 
+    @staticmethod
+    def _short_time(ts: Any) -> str:
+        """Format YYYY-MM-DD HH:MM:SS into compact MM-DD HH:MM for table display."""
+        s = str(ts or "").strip()
+        if len(s) >= 16 and s[4] == "-" and s[7] == "-":
+            return s[5:16]
+        return s or "-"
+
+    @staticmethod
+    def _format_size_bytes(size_bytes: Any) -> str:
+        """Format byte size into human-readable GB/MB/KB string; empty when <= 0."""
+        try:
+            val = int(size_bytes or 0)
+        except (TypeError, ValueError):
+            return ""
+        if val <= 0:
+            return ""
+        if val >= 1024 ** 3:
+            gb = val / (1024 ** 3)
+            return f"{gb:.1f} GB" if gb >= 10 else f"{gb:.2f} GB"
+        if val >= 1024 ** 2:
+            return f"{val / (1024 ** 2):.0f} MB"
+        return f"{max(1, val // 1024)} KB"
+
+    @staticmethod
+    def _extract_friendly_movie_title(library_path: str, cloud_path: str = "", item_name: str = "") -> str:
+        """Extract clean movie title (code + actor + year) without common root prefixes."""
+        if item_name and str(item_name).strip():
+            return str(item_name).strip()
+        lib = str(library_path or "").replace("\\", "/").strip()
+        skip_parents = {
+            "", "/", ".", "JP", "EN", "CN", "VR",
+            "9KG", "9KG_input", "9KG_downloads", "9KG待整理", "9KG已刮削",
+        }
+        if lib:
+            p = PurePosixPath(lib)
+            parent = p.parent.name
+            stem = p.stem or p.name
+            is_brand_folder = (
+                parent.isascii()
+                and parent.replace("_", "").replace("-", "").isalnum()
+                and " " not in parent
+                and len(parent) <= 12
+            )
+            if parent not in skip_parents and (" " in parent or (len(parent) > len(stem) and not is_brand_folder)):
+                return parent
+            return stem or "-"
+        cloud = str(cloud_path or "").replace("\\", "/").strip()
+        if cloud:
+            return PurePosixPath(cloud).name or "-"
+        return "-"
+
+    @classmethod
+    def _format_delete_display(cls, rec: dict) -> Tuple[str, str, str]:
+        """Build (primary_title, sub_note, tooltip) for delete audit rows."""
+        status = str(rec.get("status") or "")
+        lib_path = str(rec.get("library_path") or "")
+        cloud_path = str(rec.get("cloud_path") or "")
+        item_name = str(rec.get("item_name") or "")
+        cloud_size = rec.get("cloud_size") or 0
+        detail = str(rec.get("detail") or "")
+
+        legacy_detail_map = {
+            "Dry-run mode: would delete cloud file & inbox .strm": "演练命中（未真实删除）",
+            "Library .strm still exists after cooldown": "冷却结束后成品库 STRM 仍存在",
+            "Recent NGi wash detected": "检测到近期洗版回收记录",
+            "Not a hardlinked inbox item (likely legacy library)": "",
+            "Inbox .strm already absent": "本地原 STRM 已不存在",
+            "Resolved cloud path outside cloud_inbox": "115 路径超出管理范围",
+            "WebDAV client not configured": "未配置 CD2 WebDAV",
+        }
+
+        primary = cls._extract_friendly_movie_title(lib_path, cloud_path, item_name)
+        cloud_name = PurePosixPath(cloud_path.replace("\\", "/")).name if cloud_path else ""
+        size_str = cls._format_size_bytes(cloud_size)
+
+        tooltip_parts: List[str] = []
+        if cloud_path:
+            tooltip_parts.append(f"云端：{cloud_path}")
+        if lib_path and lib_path != cloud_path:
+            tooltip_parts.append(f"本地：{lib_path}")
+        tooltip = "\n".join(tooltip_parts)
+
+        if status == "DELETE_OK":
+            notes: List[str] = []
+            if cloud_name and cloud_name != primary:
+                notes.append(f"115：{cloud_name}")
+            if size_str:
+                notes.append(f"释放 {size_str}")
+            sub_note = " · ".join(notes)
+        elif status == "DELETE_INBOX_ONLY":
+            sub_note = f"云端已缺失：{cloud_name}" if cloud_name else ""
+        elif status == "SKIP_NO_INDEX":
+            sub_note = ""
+        elif status == "DRY_DELETE":
+            notes = [f"拟删 115：{cloud_name}"] if cloud_name else []
+            if size_str:
+                notes.append(size_str)
+            sub_note = " · ".join(notes)
+        else:
+            sub_note = legacy_detail_map.get(detail, detail)
+
+        return primary, sub_note, tooltip
+
+    @classmethod
+    def _format_organize_display(cls, rec: dict) -> Tuple[str, str, str]:
+        """Build (display_name, sub_note, tooltip) for organize audit rows."""
+        raw_path = str(rec.get("dest") or rec.get("src") or "")
+        src_path = str(rec.get("src") or "")
+        zone_short = cls._short_zone_name(rec.get("zone", ""))
+        detail = str(rec.get("detail") or "")
+
+        skip_parents = {
+            "", "/", ".", "JP", "EN", "CN", "VR",
+            "9KG_input", "9KG_downloads", "9KG待整理", "9KG已刮削",
+        }
+        if zone_short:
+            skip_parents.add(zone_short)
+
+        if raw_path:
+            p = PurePosixPath(raw_path.replace("\\", "/"))
+            parent = p.parent.name
+            display_name = f"{parent}/{p.name}" if parent and parent not in skip_parents else (p.name or raw_path)
+        else:
+            display_name = "-"
+
+        tooltip_parts: List[str] = []
+        if src_path and src_path != raw_path:
+            tooltip_parts.append(f"源：{src_path}")
+        if raw_path:
+            tooltip_parts.append(f"目标：{raw_path}")
+        return display_name, detail, "\n".join(tooltip_parts)
+
+    @staticmethod
+    def _stat_chip(text: str, color: str = "default") -> dict:
+        return {
+            "component": "VChip",
+            "props": {"size": "x-small", "color": color, "variant": "tonal"},
+            "text": text,
+        }
+
+    @staticmethod
+    def _build_main_note_cell(primary: str, sub_note: str = "", tooltip: str = "") -> dict:
+        content = [{"component": "div", "props": {"class": "font-weight-medium"}, "text": primary}]
+        if sub_note:
+            content.append(
+                {"component": "div", "props": {"class": "text-caption text-medium-emphasis"}, "text": sub_note}
+            )
+        cell: Dict[str, Any] = {"component": "td", "content": content}
+        if tooltip:
+            cell["props"] = {"title": tooltip}
+        return cell
+
+    @classmethod
+    def _build_history_panel(
+        cls,
+        title: str,
+        chips: List[dict],
+        latest_time: str,
+        headers: List[str],
+        rows: List[dict],
+        empty_text: str,
+        total_count: int = 0,
+    ) -> dict:
+        """Build one collapsible VExpansionPanel with summary chips in title and compact VTable inside."""
+        title_items: List[dict] = [
+            {"component": "span", "props": {"class": "text-subtitle-2 font-weight-bold me-1"}, "text": title},
+            *chips,
+        ]
+        if latest_time:
+            title_items.append(
+                {
+                    "component": "span",
+                    "props": {"class": "text-caption text-medium-emphasis ms-auto"},
+                    "text": f"最近 {latest_time}",
+                }
+            )
+
+        if rows:
+            panel_body: List[dict] = [
+                {
+                    "component": "VTable",
+                    "props": {"hover": True, "density": "compact"},
+                    "content": [
+                        {
+                            "component": "thead",
+                            "content": [
+                                {
+                                    "component": "tr",
+                                    "content": [{"component": "th", "text": h} for h in headers],
+                                }
+                            ],
+                        },
+                        {"component": "tbody", "content": rows},
+                    ],
+                }
+            ]
+            if total_count > len(rows):
+                panel_body.append(
+                    {
+                        "component": "div",
+                        "props": {"class": "text-caption text-medium-emphasis mt-2"},
+                        "text": f"仅展示最近 {len(rows)} 条，共 {total_count} 条记录。",
+                    }
+                )
+        else:
+            panel_body = [
+                {"component": "div", "props": {"class": "text-body-2 text-medium-emphasis"}, "text": empty_text}
+            ]
+
+        return {
+            "component": "VExpansionPanel",
+            "content": [
+                {
+                    "component": "VExpansionPanelTitle",
+                    "content": [
+                        {
+                            "component": "div",
+                            "props": {"class": "d-flex align-center flex-wrap ga-2 w-100 pe-2"},
+                            "content": title_items,
+                        }
+                    ],
+                },
+                {
+                    "component": "VExpansionPanelText",
+                    "content": panel_body,
+                },
+            ],
+        }
+
     def get_page(self) -> List[dict]:
         health = self.get_data("last_health_report") or {}
         del_audit = self.get_data("delete_audit") or []
@@ -1502,7 +1732,7 @@ class CloudAdultStrm(_PluginBase):
 
         sections: List[dict] = []
 
-        # 1. Health summary table
+        # 1. Health summary table (kept expanded at top)
         zones = health.get("zones") or []
         if zones:
             rows = []
@@ -1561,15 +1791,17 @@ class CloudAdultStrm(_PluginBase):
                 }
             )
 
-        # 2. Delete sync audit table (通俗中文标签：结果·原因)
+        history_panels: List[dict] = []
+
+        # 2. Delete sync audit panel (collapsible with stat chips)
         delete_status_map = {
             "DELETE_OK": ("已删115和本地STRM", "success"),
             "DELETE_INBOX_ONLY": ("115无文件·已清残留STRM", "info"),
             "DRY_DELETE": ("演练命中（未真删）", "primary"),
             "SKIP_STILL_EXISTS": ("未删115·片源仍在", "default"),
-            "SKIP_WASH_SIBLING": ("未删115·保留新版", "default"),
-            "SKIP_WASH_RECYCLE": ("未删115·刚洗版保护", "default"),
-            "SKIP_NO_INDEX": ("未删115·老库片源", "default"),
+            "SKIP_WASH_SIBLING": ("未删115·保留新版", "warning"),
+            "SKIP_WASH_RECYCLE": ("未删115·刚洗版保护", "warning"),
+            "SKIP_NO_INDEX": ("跳过无硬链strm", "default"),
             "SKIP_INBOX_GONE": ("未删115·本地已空", "default"),
             "SKIP_STILL_LINKED": ("未删115·仍有硬链", "warning"),
             "SKIP_PATH_OUTSIDE": ("拦截·路径超出范围", "error"),
@@ -1577,33 +1809,49 @@ class CloudAdultStrm(_PluginBase):
             "ERR_NO_WEBDAV": ("未配WebDAV", "error"),
             "ERROR": ("执行异常", "error"),
         }
-        legacy_detail_map = {
-            "Deleted 115 source file & local inbox .strm": "已同步删除 115 云端源文件，并清理本地原 STRM 文件",
-            "115 file already missing; cleaned local inbox .strm": "115 网盘里已没有该视频，已顺手清掉本地残留的 STRM 文件",
-            "已同步删除 115 云端源文件与本地入箱 STRM": "已同步删除 115 云端源文件，并清理本地原 STRM 文件",
-            "115 云端源文件已不存在，已顺手清理本地入箱 STRM": "115 网盘里已没有该视频，已顺手清掉本地残留的 STRM 文件",
-            "Dry-run mode: would delete cloud file & inbox .strm": "演练模式：已精准匹配 115 源文件与本地 STRM（未执行真实删除）",
-            "Library .strm still exists after cooldown": "冷却结束后成品库 STRM 仍存在，已跳过",
-            "Recent NGi wash detected": "检测到近期洗版回收记录，已自动避让",
-            "Not a hardlinked inbox item (likely legacy library)": "未命中硬链索引（老库直存片源），安全跳过",
-            "Inbox .strm already absent": "本地原 STRM 文件已不存在",
-            "Resolved cloud path outside cloud_inbox": "解析出的 115 路径超出管理目录范围，已安全拦截",
-            "WebDAV client not configured": "未配置 CD2 WebDAV 连接信息",
-        }
         if del_audit:
+            error_statuses = {"ERROR", "ERR_NO_WEBDAV", "CIRCUIT_BREAKER", "SKIP_PATH_OUTSIDE"}
+            deleted_cloud = sum(1 for r in del_audit if r.get("status") == "DELETE_OK")
+            cleaned_residual = sum(1 for r in del_audit if r.get("status") == "DELETE_INBOX_ONLY")
+            errors = sum(1 for r in del_audit if r.get("status") in error_statuses)
+            skipped = sum(
+                1
+                for r in del_audit
+                if (str(r.get("status", "")).startswith("SKIP_") and r.get("status") not in error_statuses)
+                or r.get("status") == "DRY_DELETE"
+            )
+            total_freed = sum(int(r.get("cloud_size") or 0) for r in del_audit if r.get("status") == "DELETE_OK")
+            del_chips = [self._stat_chip(f"共 {len(del_audit)} 条")]
+            if deleted_cloud > 0:
+                del_chips.append(self._stat_chip(f"已删云端 {deleted_cloud}", "success"))
+            if cleaned_residual > 0:
+                del_chips.append(self._stat_chip(f"清残留 {cleaned_residual}", "info"))
+            if skipped > 0:
+                del_chips.append(self._stat_chip(f"跳过 {skipped}", "default"))
+            if errors > 0:
+                del_chips.append(self._stat_chip(f"异常 {errors}", "error"))
+            freed_str = self._format_size_bytes(total_freed)
+            if freed_str:
+                del_chips.append(self._stat_chip(f"释放 {freed_str}", "success"))
+
             d_rows = []
             for rec in del_audit[:25]:
                 raw_st = rec.get("status", "")
                 st_label, st_color = delete_status_map.get(raw_st, (raw_st, "default"))
-                raw_detail = rec.get("detail", "")
-                cn_detail = legacy_detail_map.get(raw_detail, raw_detail)
+                raw_time = str(rec.get("time") or "")
+                primary, sub_note, tooltip = self._format_delete_display(rec)
                 d_rows.append(
                     {
                         "component": "tr",
                         "content": [
-                            {"component": "td", "text": rec.get("time", "")},
                             {
                                 "component": "td",
+                                "props": {"class": "text-no-wrap text-caption", "title": raw_time},
+                                "text": self._short_time(raw_time),
+                            },
+                            {
+                                "component": "td",
+                                "props": {"class": "text-no-wrap"},
                                 "content": [
                                     {
                                         "component": "VChip",
@@ -1612,50 +1860,28 @@ class CloudAdultStrm(_PluginBase):
                                     }
                                 ],
                             },
-                            {"component": "td", "text": rec.get("zone", "").split(":", 1)[-1]},
-                            {"component": "td", "text": rec.get("cloud_path") or rec.get("library_path", "")},
-                            {"component": "td", "text": cn_detail},
+                            {
+                                "component": "td",
+                                "props": {"class": "text-no-wrap"},
+                                "text": self._short_zone_name(rec.get("zone", "")),
+                            },
+                            self._build_main_note_cell(primary, sub_note=sub_note, tooltip=tooltip),
                         ],
                     }
                 )
-            sections.append(
-                {
-                    "component": "VRow",
-                    "content": [
-                        {
-                            "component": "VCol",
-                            "props": {"cols": 12},
-                            "content": [
-                                {"component": "div", "props": {"class": "text-subtitle-1 font-weight-bold mb-2"}, "text": "Emby 删片清 115 审计记录"},
-                                {
-                                    "component": "VTable",
-                                    "props": {"hover": True, "density": "compact"},
-                                    "content": [
-                                        {
-                                            "component": "thead",
-                                            "content": [
-                                                {
-                                                    "component": "tr",
-                                                    "content": [
-                                                        {"component": "th", "text": "时间"},
-                                                        {"component": "th", "text": "状态"},
-                                                        {"component": "th", "text": "分区"},
-                                                        {"component": "th", "text": "目标路径"},
-                                                        {"component": "th", "text": "说明"},
-                                                    ],
-                                                }
-                                            ],
-                                        },
-                                        {"component": "tbody", "content": d_rows},
-                                    ],
-                                },
-                            ],
-                        }
-                    ],
-                }
+            history_panels.append(
+                self._build_history_panel(
+                    title="Emby 删片清 115",
+                    chips=del_chips,
+                    latest_time=self._short_time(del_audit[0].get("time", "")),
+                    headers=["时间", "状态", "分区", "影片与备注"],
+                    rows=d_rows,
+                    empty_text="暂无 Emby 删片联动记录",
+                    total_count=len(del_audit),
+                )
             )
 
-        # 3. Organize audit table
+        # 3. Organize audit panel (collapsible with stat chips)
         org_action_map = {
             "MOVED": ("已清洗转移", "success"),
             "MOVE_OK": ("已清洗转移", "success"),
@@ -1672,17 +1898,55 @@ class CloudAdultStrm(_PluginBase):
             "ERROR": ("执行报错", "error"),
         }
         if last_org or org_audit:
+            if last_org:
+                moved_cnt = int(last_org.get("moved", 0) or 0)
+                deleted_cnt = int(last_org.get("deleted", 0) or 0)
+                cleaned_cnt = int(last_org.get("cleaned_dirs", 0) or 0)
+                quar_cnt = int(last_org.get("quarantined", 0) or 0)
+                err_cnt = int(last_org.get("errors", 0) or 0)
+            else:
+                moved_cnt = sum(1 for r in org_audit if r.get("action") in ("MOVED", "MOVE_OK", "DRY_MOVE"))
+                deleted_cnt = sum(1 for r in org_audit if r.get("action") in ("DEL_JUNK", "DRY_DEL_JUNK"))
+                cleaned_cnt = sum(1 for r in org_audit if r.get("action") in ("DEL_EMPTY_DIR", "DRY_DEL_EMPTY_DIR"))
+                quar_cnt = sum(1 for r in org_audit if r.get("action") in ("QUARANTINE", "DRY_QUARANTINE"))
+                err_cnt = sum(1 for r in org_audit if r.get("action") == "ERROR")
+
+            org_chips: List[dict] = []
+            if last_org:
+                org_chips.append(
+                    self._stat_chip(
+                        "演练" if last_org.get("dry_run") else "正式",
+                        "primary" if last_org.get("dry_run") else "success",
+                    )
+                )
+            org_chips.append(self._stat_chip(f"转移 {moved_cnt}", "success"))
+            if deleted_cnt > 0:
+                org_chips.append(self._stat_chip(f"清杂 {deleted_cnt}", "info"))
+            if cleaned_cnt > 0:
+                org_chips.append(self._stat_chip(f"清空目录 {cleaned_cnt}", "info"))
+            if quar_cnt > 0:
+                org_chips.append(self._stat_chip(f"隔离 {quar_cnt}", "warning"))
+            if err_cnt > 0:
+                org_chips.append(self._stat_chip(f"报错 {err_cnt}", "error"))
+
             o_rows = []
             for rec in org_audit[:25]:
                 raw_act = rec.get("action", "")
                 act_label, act_color = org_action_map.get(raw_act, (raw_act, "default"))
+                raw_time = str(rec.get("time") or "")
+                display_name, sub_note, tooltip = self._format_organize_display(rec)
                 o_rows.append(
                     {
                         "component": "tr",
                         "content": [
-                            {"component": "td", "text": rec.get("time", "")},
                             {
                                 "component": "td",
+                                "props": {"class": "text-no-wrap text-caption", "title": raw_time},
+                                "text": self._short_time(raw_time),
+                            },
+                            {
+                                "component": "td",
+                                "props": {"class": "text-no-wrap"},
                                 "content": [
                                     {
                                         "component": "VChip",
@@ -1691,56 +1955,29 @@ class CloudAdultStrm(_PluginBase):
                                     }
                                 ],
                             },
-                            {"component": "td", "text": rec.get("zone", "").split(":", 1)[-1]},
-                            {"component": "td", "text": rec.get("dest") or rec.get("src", "")},
-                            {"component": "td", "text": rec.get("detail", "")},
+                            {
+                                "component": "td",
+                                "props": {"class": "text-no-wrap"},
+                                "text": self._short_zone_name(rec.get("zone", "")),
+                            },
+                            self._build_main_note_cell(display_name, sub_note=sub_note, tooltip=tooltip),
                         ],
                     }
                 )
-            summary_text = (
-                f"最近清洗转移：{last_org.get('time', '-')}（{'演练' if last_org.get('dry_run') else '正式'}）"
-                f" | 转移 {last_org.get('moved', 0)} / 清垃圾 {last_org.get('deleted', 0)}"
-                + (f" / 清空目录 {last_org.get('cleaned_dirs', 0)}" if last_org.get("cleaned_dirs") else "")
-                + f" / 隔离 {last_org.get('quarantined', 0)} / 报错 {last_org.get('errors', 0)}"
-            )
-            sections.append(
-                {
-                    "component": "VRow",
-                    "content": [
-                        {
-                            "component": "VCol",
-                            "props": {"cols": 12},
-                            "content": [
-                                {"component": "div", "props": {"class": "text-subtitle-1 font-weight-bold mb-2"}, "text": summary_text},
-                                {
-                                    "component": "VTable",
-                                    "props": {"hover": True, "density": "compact"},
-                                    "content": [
-                                        {
-                                            "component": "thead",
-                                            "content": [
-                                                {
-                                                    "component": "tr",
-                                                    "content": [
-                                                        {"component": "th", "text": "时间"},
-                                                        {"component": "th", "text": "动作"},
-                                                        {"component": "th", "text": "分区"},
-                                                        {"component": "th", "text": "路径"},
-                                                        {"component": "th", "text": "说明"},
-                                                    ],
-                                                }
-                                            ],
-                                        },
-                                        {"component": "tbody", "content": o_rows},
-                                    ],
-                                } if o_rows else {"component": "div", "text": "最近整理无变更条目"},
-                            ],
-                        }
-                    ],
-                }
+            org_latest = self._short_time(last_org.get("time") or (org_audit[0].get("time") if org_audit else ""))
+            history_panels.append(
+                self._build_history_panel(
+                    title="云端清洗转移",
+                    chips=org_chips,
+                    latest_time=org_latest,
+                    headers=["时间", "动作", "分区", "文件与备注"],
+                    rows=o_rows,
+                    empty_text="最近整理无变更条目",
+                    total_count=len(org_audit),
+                )
             )
 
-        # 4. LTX upgrade queue table (v2.0)
+        # 4. LTX upgrade queue panel (collapsible with stat chips)
         last_ltx = self.get_data("last_ltx_summary") or {}
         ltx_rows_data = self._ltx_store.recent(25) if self._ltx_store else []
         ltx_counts = self._ltx_store.summary_counts() if self._ltx_store else {}
@@ -1753,6 +1990,20 @@ class CloudAdultStrm(_PluginBase):
             "SKIPPED": ("已跳过", "default"),
         }
         if last_ltx or ltx_rows_data:
+            ltx_chips: List[dict] = []
+            if last_ltx:
+                is_ltx_dry = bool(last_ltx.get("dry_run", True))
+                ltx_chips.append(self._stat_chip("演练" if is_ltx_dry else "正式", "primary" if is_ltx_dry else "success"))
+            ltx_chips.extend([
+                self._stat_chip(f"待推 {ltx_counts.get('CANDIDATE', 0)}", "info"),
+                self._stat_chip(f"已推送 {ltx_counts.get('SUBMITTED', 0)}", "primary"),
+                self._stat_chip(f"已完成 {ltx_counts.get('COMPLETED', 0)}", "success"),
+            ])
+            if ltx_counts.get("REVIEW", 0) > 0:
+                ltx_chips.append(self._stat_chip(f"复核 {ltx_counts.get('REVIEW', 0)}", "warning"))
+            if ltx_counts.get("FAILED", 0) > 0:
+                ltx_chips.append(self._stat_chip(f"失败 {ltx_counts.get('FAILED', 0)}", "error"))
+
             l_rows = []
             for rec in ltx_rows_data:
                 st_label, st_color = ltx_status_map.get(rec.get("status", ""), (rec.get("status", ""), "default"))
@@ -1761,9 +2012,10 @@ class CloudAdultStrm(_PluginBase):
                     {
                         "component": "tr",
                         "content": [
-                            {"component": "td", "text": rec.get("code", "")},
+                            {"component": "td", "props": {"class": "text-no-wrap font-weight-medium"}, "text": rec.get("code", "")},
                             {
                                 "component": "td",
+                                "props": {"class": "text-no-wrap"},
                                 "content": [
                                     {
                                         "component": "VChip",
@@ -1772,46 +2024,40 @@ class CloudAdultStrm(_PluginBase):
                                     }
                                 ],
                             },
-                            {"component": "td", "text": reason_cn},
+                            {"component": "td", "props": {"class": "text-no-wrap"}, "text": reason_cn},
                             {"component": "td", "text": rec.get("detail", "")},
                         ],
                     }
                 )
-            ltx_summary_text = (
-                f"LTX 破解洗版：{last_ltx.get('time', '-')}（{'演练' if last_ltx.get('dry_run', True) else '正式'}）"
-                f" | 待推 {ltx_counts.get('CANDIDATE', 0)} / 已推送 {ltx_counts.get('SUBMITTED', 0)}"
-                f" / 已完成 {ltx_counts.get('COMPLETED', 0)} / 复核 {ltx_counts.get('REVIEW', 0)}"
+            ltx_latest = self._short_time(
+                last_ltx.get("time") or (ltx_rows_data[0].get("updated_at") if ltx_rows_data else "")
             )
+            history_panels.append(
+                self._build_history_panel(
+                    title="LTX 破解洗版",
+                    chips=ltx_chips,
+                    latest_time=ltx_latest,
+                    headers=["番号", "洗版状态", "老片类型", "说明"],
+                    rows=l_rows,
+                    empty_text="暂无 LTX 洗版队列记录",
+                )
+            )
+
+        if history_panels:
             sections.append(
                 {
                     "component": "VRow",
+                    "props": {"class": "mt-2"} if sections else {},
                     "content": [
                         {
                             "component": "VCol",
                             "props": {"cols": 12},
                             "content": [
-                                {"component": "div", "props": {"class": "text-subtitle-1 font-weight-bold mb-2"}, "text": ltx_summary_text},
                                 {
-                                    "component": "VTable",
-                                    "props": {"hover": True, "density": "compact"},
-                                    "content": [
-                                        {
-                                            "component": "thead",
-                                            "content": [
-                                                {
-                                                    "component": "tr",
-                                                    "content": [
-                                                        {"component": "th", "text": "番号"},
-                                                        {"component": "th", "text": "洗版状态"},
-                                                        {"component": "th", "text": "老片类型"},
-                                                        {"component": "th", "text": "说明"},
-                                                    ],
-                                                }
-                                            ],
-                                        },
-                                        {"component": "tbody", "content": l_rows},
-                                    ],
-                                } if l_rows else {"component": "div", "text": "暂无 LTX 洗版队列记录"},
+                                    "component": "VExpansionPanels",
+                                    "props": {"multiple": True, "variant": "accordion"},
+                                    "content": history_panels,
+                                }
                             ],
                         }
                     ],
