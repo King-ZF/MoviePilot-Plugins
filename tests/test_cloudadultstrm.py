@@ -1825,6 +1825,166 @@ class TestPluginV217Dashboard(unittest.TestCase):
             ltx_day0_texts = [t for t, _ in _collect_nodes_with_title(panels[2]["content"][1]["content"][0]["content"][0]["content"][0])]
             self.assertIn("SONE-500 · MIDA-111", ltx_day0_texts)
 
+    def test_v2111_actor_column_across_all_three_panels(self):
+        from cloudadultstrm.inode_index import InodeIndex
+        from cloudadultstrm.ltx_upgrader import LtxUpgradeStore
+
+        def _collect_texts(node):
+            out = []
+            if isinstance(node, dict):
+                if node.get("text"):
+                    out.append(str(node["text"]))
+                for child in node.get("content") or []:
+                    out.extend(_collect_texts(child))
+            elif isinstance(node, list):
+                for item in node:
+                    out.extend(_collect_texts(item))
+            return out
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            in_jp = root / "in" / "JP"
+            in_en = root / "in" / "EN"
+            lib_jp = root / "lib" / "JP"
+            lib_en = root / "lib" / "EN"
+            in_jp.mkdir(parents=True)
+            in_en.mkdir(parents=True)
+            (lib_jp / "PBD" / "PBD-533 多人作品 2026").mkdir(parents=True)
+            (lib_jp / "PRED" / "PRED-905 楪可怜 2026").mkdir(parents=True)
+            (lib_en / "Blacked" / "Blacked.26.11.19 Frances Bentley").mkdir(parents=True)
+
+            # Create hardlinked inbox <-> library files for InodeIndex lookup
+            in_pbd = in_jp / "PBD-533-LTX.strm"
+            in_pbd.write_text("http://192.168.1.100:18003/?pickcode=1&sha1=AAA/media/9KG/9KG_input/JP/PBD-533-LTX.mp4", encoding="utf-8")
+            os.link(in_pbd, lib_jp / "PBD" / "PBD-533 多人作品 2026" / "PBD-533-LTX破解.strm")
+
+            in_en_strm = in_en / "Blacked.26.11.19.Frances.Bentley.4k-C.strm"
+            in_en_strm.write_text("http://192.168.1.100:18003/?pickcode=2&sha1=BBB/media/9KG/9KG_input/EN/Blacked.26.11.19.Frances.Bentley.4k-C.mp4", encoding="utf-8")
+            os.link(in_en_strm, lib_en / "Blacked" / "Blacked.26.11.19 Frances Bentley" / "Blacked.26.11.19 辣妹-C.strm")
+
+            # Disk brand-dir only (NOT yet in InodeIndex) -> resolves via O(1) disk lookup!
+            (lib_jp / "PRED" / "PRED-905 楪可怜 2026" / "PRED-905-LTX破解.strm").write_text("x", encoding="utf-8")
+
+            rules = [
+                ZoneRule("/115open/云下载/9KG/JP", "/115open/media/9KG/9KG_input/JP", str(in_jp), str(lib_jp), "/115media/JP", "JP"),
+                ZoneRule("/115open/云下载/9KG/EN", "/115open/media/9KG/9KG_input/EN", str(in_en), str(lib_en), "/115media/EN", "EN"),
+            ]
+            plugin = CloudAdultStrm()
+            plugin.init_plugin({"enabled": True, "delete_dry_run": False})
+            plugin._rules = rules
+            idx = InodeIndex(root / "inode.db")
+            idx.rebuild(rules)
+            plugin._index = idx
+
+            store = LtxUpgradeStore(root / "ltx.db")
+            store.upsert(
+                code="JUR-390", zone_name="JP:JP", reason="censored",
+                status="COMPLETED", old_library_path="/资源下载/onestrm/media/9KG/JP/JUR/JUR-390 新妻ゆうか 2025/JUR-390.strm",
+                completed_at="2026-12-14 15:36:14", detail="完成",
+            )
+            plugin._ltx_store = store
+
+            # Unit tests on _extract_actors_from_library_path across JP, multi-actor JP, EN, CN, unknown
+            self.assertEqual(
+                plugin._extract_actors_from_library_path("/lib/JP/SGKI/SGKI-108 神木丽 2026/SGKI-108-LTX破解.strm", code="SGKI-108", zone="JP:JP"),
+                "神木丽",
+            )
+            self.assertEqual(
+                plugin._extract_actors_from_library_path("/lib/JP/JUR/JUR-205 めぐり（藤浦めぐ）,大槻响 2025/JUR-205-C.strm", code="JUR-205", zone="JP:JP"),
+                "めぐり（藤浦めぐ）、大槻响",
+            )
+            self.assertEqual(
+                plugin._extract_actors_from_library_path("/lib/EN/Blacked/Blacked.26.11.19 Frances Bentley/Blacked.26.11.19-C.strm", zone="EN:EN"),
+                "Frances Bentley",
+            )
+            self.assertEqual(
+                plugin._extract_actors_from_library_path("/lib/CN/CM/91CM-007 聂小倩,杜鹃 2021/91CM-007-U.strm", code="91CM-007", zone="CN:CN"),
+                "聂小倩、杜鹃",
+            )
+            self.assertEqual(
+                plugin._extract_actors_from_library_path("/lib/CN/CM/91CM-017 未知演员 2020/91CM-017-U.strm", code="91CM-017", zone="CN:CN"),
+                "",
+            )
+
+            data_map = {
+                "delete_audit": [
+                    {
+                        "time": "2026-12-14 02:24:14", "status": "DELETE_OK", "zone": "JP:JP",
+                        "item_name": "SGKI-108 标题 2026",
+                        "library_path": "/资源下载/onestrm/media/9KG/JP/SGKI/SGKI-108 神木丽 2026/SGKI-108-LTX破解.strm",
+                        "cloud_path": "/115open/media/9KG/9KG_input/JP/SGKI-108-UC.mp4",
+                        "cloud_size": 4 * (1024 ** 3),
+                    },
+                    {
+                        "time": "2026-12-14 02:07:47", "status": "DELETE_OK", "zone": "EN:EN",
+                        "library_path": "/资源下载/onestrm/media/9KG/EN/Blacked/Blacked.26.11.19 Frances Bentley/Blacked.26.11.19-C.strm",
+                        "cloud_path": "/115open/media/9KG/9KG_input/EN/Blacked.26.11.19.Frances.Bentley.4k-C.mp4",
+                        "cloud_size": 3 * (1024 ** 3),
+                    },
+                ],
+                "organize_audit": [
+                    {
+                        "time": "2026-12-14 16:10:08", "action": "MOVE_OK", "zone": "JP:JP",
+                        "src": "/115open/云下载/9KG/JP/PBD-533-LTX/PBD-533-LTX.mp4",
+                        "dest": "/115open/media/9KG/9KG_input/JP/PBD-533-LTX.mp4",
+                        "detail": "",
+                    },
+                    {
+                        "time": "2026-12-14 16:10:11", "action": "MOVE_OK", "zone": "JP:JP",
+                        "src": "/115open/云下载/9KG/JP/PRED-905-LTX/PRED-905-LTX.mp4",
+                        "dest": "/115open/media/9KG/9KG_input/JP/PRED-905-LTX.mp4",
+                        "detail": "",
+                    },
+                    {
+                        "time": "2026-12-14 16:10:15", "action": "MOVE_OK", "zone": "EN:EN",
+                        "src": "/115open/云下载/9KG/EN/Blacked.26.11.19.Frances.Bentley.4k-C.mp4",
+                        "dest": "/115open/media/9KG/9KG_input/EN/Blacked.26.11.19.Frances.Bentley.4k-C.mp4",
+                        "detail": "",
+                    },
+                    {
+                        "time": "2026-12-14 15:32:17", "action": "MOVE_OK", "zone": "JP:JP",
+                        "src": "/115open/云下载/9KG/JP/JUR-390-LTX/JUR-390-LTX.mp4",
+                        "dest": "/115open/media/9KG/9KG_input/JP/JUR-390-LTX.mp4",
+                        "detail": "",
+                    },
+                    {
+                        "time": "2026-12-14 15:32:19", "action": "CLEAN_SUMMARY", "zone": "JP:JP",
+                        "src": "/115open/云下载/9KG/JP/junk", "dest": "", "detail": "清杂 2 项",
+                    },
+                ],
+                "last_organize_summary": {"time": "2026-12-14 16:10:18", "dry_run": False, "moved": 4, "exists": 0},
+                "last_ltx_summary": {"time": "2026-12-14 15:36:14", "dry_run": False},
+            }
+            plugin.get_data = lambda k: data_map.get(k)
+
+            page = plugin.get_page()
+            panels = page[0]["content"][0]["content"][0]["content"]
+            self.assertEqual(len(panels), 3)
+
+            # All 3 tables include "演员" in thead
+            for idx_p in range(3):
+                tbl = panels[idx_p]["content"][1]["content"][0]["content"][0]["content"][1]["content"][0]
+                headers = _collect_texts(tbl["content"][0])
+                self.assertIn("演员", headers)
+
+            # Panel 1 (Delete): JP 神木丽 + EN Frances Bentley
+            del_tbody = panels[0]["content"][1]["content"][0]["content"][0]["content"][1]["content"][0]["content"][1]["content"]
+            self.assertEqual(del_tbody[0]["content"][3]["text"], "神木丽")
+            self.assertEqual(del_tbody[1]["content"][3]["text"], "Frances Bentley")
+
+            # Panel 2 (Organize): PBD-533 (InodeIndex), PRED-905 (O(1) disk lookup), EN Blacked (InodeIndex by_cloud), JUR-390 (ltx_upgrades), CLEAN_SUMMARY ("-")
+            org_tbody = panels[1]["content"][1]["content"][0]["content"][0]["content"][1]["content"][0]["content"][1]["content"]
+            self.assertEqual(org_tbody[0]["content"][3]["text"], "多人作品")
+            self.assertEqual(org_tbody[1]["content"][3]["text"], "楪可怜")
+            self.assertEqual(org_tbody[2]["content"][3]["text"], "Frances Bentley")
+            self.assertEqual(org_tbody[3]["content"][3]["text"], "新妻ゆうか")
+            self.assertEqual(org_tbody[4]["content"][3]["text"], "-")
+
+            # Panel 3 (LTX): JUR-390 -> 新妻ゆうか right after 番号
+            ltx_tbody = panels[2]["content"][1]["content"][0]["content"][0]["content"][1]["content"][0]["content"][1]["content"]
+            self.assertEqual(ltx_tbody[0]["content"][1]["text"], "JUR-390")
+            self.assertEqual(ltx_tbody[0]["content"][2]["text"], "新妻ゆうか")
+
 
 if __name__ == "__main__":
     unittest.main()

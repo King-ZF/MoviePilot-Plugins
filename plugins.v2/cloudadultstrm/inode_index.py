@@ -200,3 +200,10 @@ class InodeIndex:
         with self._lock, self._connect() as con:
             row = con.execute("SELECT count(*) FROM strm_links").fetchone()
             return int(row[0]) if row else 0
+
+    def list_links(self) -> List[dict]:
+        with self._lock, self._connect() as con:
+            rows = con.execute(
+                "SELECT library_path, cloud_path, zone_name FROM strm_links"
+            ).fetchall()
+            return [dict(r) for r in rows]

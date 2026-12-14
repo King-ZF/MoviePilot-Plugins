@@ -8,6 +8,7 @@ Combines:
 """
 from __future__ import annotations
 
+import re
 import threading
 import time
 from datetime import datetime
@@ -46,6 +47,7 @@ from .ltx_upgrader import (
     LtxUpgrader,
     LtxUpgradeStore,
     parse_csv_tokens,
+    read_movie_nfo_meta,
 )
 from .models import OrganizeStats, ZoneRule, build_zone_rules_from_config, parse_zone_rules
 from .organizer import CloudOrganizer
@@ -63,7 +65,7 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端清洗转移、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
     plugin_icon = "https://raw.githubusercontent.com/ZACKLZ/MoviePilot-Plugins/main/icons/CloudAdultStrm.png?v=2"
-    plugin_version = "2.1.10"
+    plugin_version = "2.1.11"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -1933,6 +1935,189 @@ class CloudAdultStrm(_PluginBase):
         }
 
     @staticmethod
+    def _format_actor_names(raw_actors: List[str]) -> str:
+        """Deduplicate and format actor names concisely (drop unknown placeholders)."""
+        deduped: List[str] = []
+        seen: set = set()
+        for raw in raw_actors:
+            name = re.sub(r"\s+", " ", str(raw or "").strip())
+            if not name or name in ("未知", "未知演员", "-"):
+                continue
+            key = name.lower()
+            if key not in seen:
+                seen.add(key)
+                deduped.append(name)
+        if not deduped:
+            return ""
+        if len(deduped) <= 2:
+            return "、".join(deduped)
+        head = "、".join(deduped[:2])
+        return f"{head} 等{len(deduped)}人"
+
+    @classmethod
+    def _extract_actors_from_library_path(cls, library_path: str, code: str = "", zone: str = "") -> str:
+        """Extract actor name(s) from scraped library folder name (with .nfo fallback if on disk)."""
+        lib = str(library_path or "").replace("\\", "/").strip()
+        if not lib:
+            return ""
+        folder = PurePosixPath(lib).parent.name.strip()
+        eff_code = (code or cls._extract_record_code_label(lib, zone=zone)).strip()
+
+        if folder:
+            m_en = re.match(r"^[A-Za-z0-9._-]+\.\d{2,4}\.\d{2}\.\d{2}\s+(.+)$", folder)
+            if m_en:
+                rest = re.sub(r"(?:^|\s)((?:19|20)\d{2})$", "", m_en.group(1).strip()).strip()
+                if rest:
+                    actors = cls._format_actor_names(re.split(r"[,，/、]+", rest))
+                    if actors:
+                        return actors
+
+            if eff_code:
+                code_pat = re.escape(eff_code).replace(r"\-", r"[-_]?")
+                m_code = re.match(rf"^{code_pat}[\s._-]+(.+)$", folder, re.I)
+                if m_code:
+                    rest = re.sub(r"(?:^|\s)((?:19|20)\d{2})$", "", m_code.group(1).strip()).strip()
+                    if rest:
+                        actors = cls._format_actor_names(re.split(r"[,，/、]+", rest))
+                        if actors:
+                            return actors
+
+        p = Path(lib)
+        if p.is_file():
+            meta_actors = str(read_movie_nfo_meta(p, code=eff_code).get("actors") or "").strip()
+            if meta_actors and meta_actors not in ("未知", "未知演员"):
+                return meta_actors
+        return ""
+
+    def _build_actor_lookup(
+        self,
+        del_audit: List[dict],
+        ltx_rows: List[dict],
+    ) -> Tuple[Dict[str, str], Dict[str, str]]:
+        """Build fast zero-network (by_cloud_path, by_code) actor lookups from local stores."""
+        by_cloud: Dict[str, str] = {}
+        by_code: Dict[str, str] = {}
+
+        def _register(lib_p: str, cloud_p: str = "", raw_code: str = "", zone: str = "") -> None:
+            raw_region = (zone.split(":", 1)[0] if ":" in zone else zone).strip().upper()
+            region = raw_region if raw_region in ("JP", "EN", "CN", "GENERIC") else "GENERIC"
+            eff_code = ""
+            if region != "EN":
+                for src_tok in (raw_code, lib_p, cloud_p):
+                    if src_tok:
+                        p_tok = PurePosixPath(str(src_tok).replace("\\", "/"))
+                        eff_code = (
+                            parse_code(p_tok.name, region)
+                            or parse_code(p_tok.parent.name, region)
+                            or parse_code(str(src_tok), region)
+                            or ""
+                        )
+                        if eff_code:
+                            break
+            actors = self._extract_actors_from_library_path(lib_p, code=eff_code, zone=zone)
+            if not actors:
+                return
+            cp = str(cloud_p or "").strip().rstrip("/")
+            if cp and cp not in by_cloud:
+                by_cloud[cp] = actors
+            if eff_code:
+                ck = eff_code.upper()
+                if ck not in by_code:
+                    by_code[ck] = actors
+
+        if self._index is not None:
+            try:
+                for row in self._index.list_links():
+                    _register(
+                        str(row.get("library_path") or ""),
+                        str(row.get("cloud_path") or ""),
+                        zone=str(row.get("zone_name") or ""),
+                    )
+            except Exception:
+                pass
+
+        for r in ltx_rows:
+            _register(
+                str(r.get("old_library_path") or ""),
+                str(r.get("old_cloud_path") or ""),
+                raw_code=str(r.get("code") or ""),
+                zone=str(r.get("zone_name") or ""),
+            )
+
+        for r in del_audit:
+            _register(
+                str(r.get("library_path") or ""),
+                str(r.get("cloud_path") or ""),
+                raw_code=str(r.get("item_name") or ""),
+                zone=str(r.get("zone") or ""),
+            )
+
+        return by_cloud, by_code
+
+    def _lookup_actor_on_disk_by_code(self, code: str, zone: str = "") -> str:
+        """O(1) local brand-dir lookup for newly scraped movies not yet in InodeIndex."""
+        raw_region = (zone.split(":", 1)[0] if ":" in zone else zone).strip().upper()
+        if raw_region == "EN" or not code or "-" not in code or not self._rules:
+            return ""
+        zone_short = self._short_zone_name(zone)
+        prefix = code.split("-", 1)[0].upper()
+        code_l = code.lower()
+        for rule in self._rules:
+            if zone and rule.name != zone and self._short_zone_name(rule.name) != zone_short:
+                continue
+            brand_dir = Path(rule.local_library) / prefix
+            if not brand_dir.is_dir():
+                continue
+            try:
+                for child in sorted(brand_dir.iterdir()):
+                    if not child.is_dir():
+                        continue
+                    cname = child.name.lower()
+                    if (
+                        cname == code_l
+                        or cname.startswith(code_l + " ")
+                        or cname.startswith(code_l + "-")
+                        or cname.startswith(code_l + "_")
+                    ):
+                        actors = self._extract_actors_from_library_path(
+                            str(child / "x.strm"), code=code, zone=zone or rule.name
+                        )
+                        if actors:
+                            return actors
+            except OSError:
+                continue
+        return ""
+
+    def _resolve_actor_label(
+        self,
+        *,
+        library_path: str = "",
+        cloud_path: str = "",
+        code: str = "",
+        zone: str = "",
+        by_cloud: Dict[str, str],
+        by_code: Dict[str, str],
+        disk_cache: Dict[Tuple[str, str], str],
+    ) -> str:
+        if library_path:
+            actors = self._extract_actors_from_library_path(library_path, code=code, zone=zone)
+            if actors:
+                return actors
+        cp = str(cloud_path or "").strip().rstrip("/")
+        if cp and cp in by_cloud:
+            return by_cloud[cp]
+        ck = str(code or "").strip().upper()
+        if ck and ck in by_code:
+            return by_code[ck]
+        if ck:
+            cache_key = (ck, str(zone or ""))
+            if cache_key not in disk_cache:
+                disk_cache[cache_key] = self._lookup_actor_on_disk_by_code(ck, zone)
+            if disk_cache[cache_key]:
+                return disk_cache[cache_key]
+        return "-"
+
+    @staticmethod
     def _build_main_note_cell(primary: str, sub_note: str = "", tooltip: str = "") -> dict:
         content = [{"component": "div", "props": {"class": "font-weight-medium"}, "text": primary}]
         if sub_note:
@@ -2236,6 +2421,11 @@ class CloudAdultStrm(_PluginBase):
         del_audit = self.get_data("delete_audit") or []
         org_audit = self.get_data("organize_audit") or []
         last_org = self.get_data("last_organize_summary") or {}
+        last_ltx = self.get_data("last_ltx_summary") or {}
+        ltx_rows_data = self._ltx_store.recent(MAX_AUDIT_ITEMS) if self._ltx_store else []
+        ltx_counts = self._ltx_store.summary_counts() if self._ltx_store else {}
+        by_cloud_actors, by_code_actors = self._build_actor_lookup(del_audit, ltx_rows_data)
+        actor_disk_cache: Dict[Tuple[str, str], str] = {}
 
         sections: List[dict] = []
 
@@ -2341,6 +2531,22 @@ class CloudAdultStrm(_PluginBase):
                     raw_st = rec.get("status", "")
                     st_label, st_color = delete_status_map.get(raw_st, (raw_st, "default"))
                     primary, sub_note, tooltip = self._format_delete_display(rec)
+                    del_zone = str(rec.get("zone") or "")
+                    del_code = self._extract_record_code_label(
+                        rec.get("item_name", ""),
+                        rec.get("cloud_path", ""),
+                        rec.get("library_path", ""),
+                        zone=del_zone,
+                    )
+                    actor_text = self._resolve_actor_label(
+                        library_path=str(rec.get("library_path") or ""),
+                        cloud_path=str(rec.get("cloud_path") or ""),
+                        code=del_code,
+                        zone=del_zone,
+                        by_cloud=by_cloud_actors,
+                        by_code=by_code_actors,
+                        disk_cache=actor_disk_cache,
+                    )
                     day_rows.append(
                         {
                             "component": "tr",
@@ -2350,7 +2556,12 @@ class CloudAdultStrm(_PluginBase):
                                 {
                                     "component": "td",
                                     "props": {"class": "text-no-wrap"},
-                                    "text": self._short_zone_name(rec.get("zone", "")),
+                                    "text": self._short_zone_name(del_zone),
+                                },
+                                {
+                                    "component": "td",
+                                    "props": {"class": "text-no-wrap text-body-2"},
+                                    "text": actor_text,
                                 },
                                 self._build_main_note_cell(primary, sub_note=sub_note, tooltip=tooltip),
                             ],
@@ -2363,7 +2574,7 @@ class CloudAdultStrm(_PluginBase):
                     title="Emby 删片清 115",
                     chips=del_chips,
                     latest_time=self._short_time(del_audit[0].get("time", "")),
-                    headers=["时间", "状态", "分区", "影片与备注"],
+                    headers=["时间", "状态", "分区", "演员", "影片与备注"],
                     day_entries=del_day_entries,
                     empty_text="暂无 Emby 删片联动记录",
                     total_days=len(del_day_groups),
@@ -2420,6 +2631,23 @@ class CloudAdultStrm(_PluginBase):
                     raw_act = rec.get("action", "")
                     act_label, act_color = org_action_map.get(raw_act, (raw_act, "default"))
                     display_name, sub_note, tooltip = self._format_organize_display(rec)
+                    org_zone = str(rec.get("zone") or "")
+                    if raw_act in ("CLEAN_SUMMARY", "DRY_CLEAN_SUMMARY"):
+                        actor_text = "-"
+                    else:
+                        org_code = self._extract_record_code_label(
+                            rec.get("dest", ""),
+                            rec.get("src", ""),
+                            zone=org_zone,
+                        )
+                        actor_text = self._resolve_actor_label(
+                            cloud_path=str(rec.get("dest") or ""),
+                            code=org_code,
+                            zone=org_zone,
+                            by_cloud=by_cloud_actors,
+                            by_code=by_code_actors,
+                            disk_cache=actor_disk_cache,
+                        )
                     day_rows.append(
                         {
                             "component": "tr",
@@ -2429,7 +2657,12 @@ class CloudAdultStrm(_PluginBase):
                                 {
                                     "component": "td",
                                     "props": {"class": "text-no-wrap"},
-                                    "text": self._short_zone_name(rec.get("zone", "")),
+                                    "text": self._short_zone_name(org_zone),
+                                },
+                                {
+                                    "component": "td",
+                                    "props": {"class": "text-no-wrap text-body-2"},
+                                    "text": actor_text,
                                 },
                                 self._build_main_note_cell(display_name, sub_note=sub_note, tooltip=tooltip),
                             ],
@@ -2443,7 +2676,7 @@ class CloudAdultStrm(_PluginBase):
                     title="云端清洗转移",
                     chips=org_chips,
                     latest_time=org_latest,
-                    headers=["时间", "动作", "分区", "文件与备注"],
+                    headers=["时间", "动作", "分区", "演员", "文件与备注"],
                     day_entries=org_day_entries,
                     empty_text="最近整理无变更条目",
                     total_days=len(org_day_groups),
@@ -2451,9 +2684,6 @@ class CloudAdultStrm(_PluginBase):
             )
 
         # 4. LTX upgrade queue panel (collapsible with stat chips + daily sub-panels)
-        last_ltx = self.get_data("last_ltx_summary") or {}
-        ltx_rows_data = self._ltx_store.recent(MAX_AUDIT_ITEMS) if self._ltx_store else []
-        ltx_counts = self._ltx_store.summary_counts() if self._ltx_store else {}
         ltx_status_map = {
             "CANDIDATE": ("待推送下载", "info"),
             "SUBMITTED": ("已推送AVdb下载", "primary"),
@@ -2482,12 +2712,22 @@ class CloudAdultStrm(_PluginBase):
                 for rec in recs:
                     st_label, st_color = ltx_status_map.get(rec.get("status", ""), (rec.get("status", ""), "default"))
                     reason_cn = "有码未破解" if rec.get("reason") == "censored" else "老破解版"
+                    actor_text = self._resolve_actor_label(
+                        library_path=str(rec.get("old_library_path") or ""),
+                        cloud_path=str(rec.get("old_cloud_path") or ""),
+                        code=str(rec.get("code") or ""),
+                        zone=str(rec.get("zone_name") or ""),
+                        by_cloud=by_cloud_actors,
+                        by_code=by_code_actors,
+                        disk_cache=actor_disk_cache,
+                    )
                     day_rows.append(
                         {
                             "component": "tr",
                             "content": [
                                 self._build_time_td(self._ltx_record_time(rec)),
                                 {"component": "td", "props": {"class": "text-no-wrap font-weight-medium"}, "text": rec.get("code", "")},
+                                {"component": "td", "props": {"class": "text-no-wrap text-body-2"}, "text": actor_text},
                                 self._status_chip_td(st_label, st_color),
                                 self._build_main_note_cell(reason_cn, sub_note=str(rec.get("detail") or "")),
                             ],
@@ -2503,7 +2743,7 @@ class CloudAdultStrm(_PluginBase):
                     title="LTX 破解洗版",
                     chips=ltx_chips,
                     latest_time=ltx_latest,
-                    headers=["时间", "番号", "洗版状态", "老片与说明"],
+                    headers=["时间", "番号", "演员", "洗版状态", "老片与说明"],
                     day_entries=ltx_day_entries,
                     empty_text="暂无 LTX 洗版队列记录",
                     total_days=len(ltx_day_groups),
