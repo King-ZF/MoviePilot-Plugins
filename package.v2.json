@@ -35,5 +35,19 @@
       "v1.1.0": "重构配置表单体验：4 个通俗分页签（连接与目录 / 云端整理入箱 / Emby删片清115 / 媒体库健康巡检），目录映射改为 5 项独立根目录 + 分区胶囊多选，告别管道符手写；Cron 升级为可视化选择器。",
       "v1.0.0": "首发全功能版本：云端入箱整理（JP/EN/CN/通用）、基于通用 Inode 索引的 Emby/Jellyfin 删片联动（4 道安全护栏+熔断）、三端一致性巡检、可视化审计看板。"
     }
+  },
+  "UGreenCheckin": {
+    "name": "绿联社区签到",
+    "description": "绿联私有云社区（club.ugnas.com）真·每日签到：支持 CookieCloud 自动同步、提取 formhash 直调官方签到接口、签到后页面复查核验、可视化签到月历与定向通知。",
+    "labels": "绿联,UGNAS,签到,Discuz,CookieCloud",
+    "version": "1.0.0",
+    "icon": "https://raw.githubusercontent.com/ZACKLZ/MoviePilot-Plugins/main/icons/UGreenCheckin.png",
+    "author": "ZACKLZ",
+    "level": 1,
+    "v2": true,
+    "v3": true,
+    "history": {
+      "v1.0.0": "首发版本：直连提取 club.ugnas.com 官方签到页 formhash 并调用 action=sign 接口完成真签到；签到后强制复查页面确认今日已签、连签天数、积分变化与官方月历；支持 MoviePilot CookieCloud 自动同步与手动 Cookie 兜底、每日 00:10 默认定时（带可配置随机抖动）、登录态失效告警及独立定向渠道通知。"
+    }
   }
 }
