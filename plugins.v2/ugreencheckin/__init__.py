@@ -34,6 +34,15 @@ from .client import (
 
 NOTIFY_DIVIDER = "━━━━━━━━━━━━━━"
 MAX_HISTORY_ITEMS = 90
+DEFAULT_CRON_START_MIN = 13  # 00:13
+DEFAULT_CRON_END_MIN = 5 * 60 + 45  # 05:45
+
+
+def generate_random_default_cron() -> str:
+    """Generate a random daily cron strictly within 00:13 ~ 05:45."""
+    total_min = random.randint(DEFAULT_CRON_START_MIN, DEFAULT_CRON_END_MIN)
+    hour, minute = divmod(total_min, 60)
+    return f"{minute} {hour} * * *"
 
 _STATUS_UI_META: Dict[str, Tuple[str, str]] = {
     "SIGNED_OK": ("签到成功", "success"),
@@ -62,7 +71,7 @@ class UGreenCheckin(_PluginBase):
         "提取 formhash 直调官方签到接口、签到后页面复查核验、可视化签到月历与定向通知。"
     )
     plugin_icon = "https://raw.githubusercontent.com/ZACKLZ/MoviePilot-Plugins/main/icons/UGreenCheckin.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.0.1"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "ugreencheckin_"
@@ -75,7 +84,7 @@ class UGreenCheckin(_PluginBase):
     _notify_mode: str = "always"
     _notify_channel: str = ""
     _notify_mtype: str = "Plugin"
-    _cron: str = "10 0 * * *"
+    _cron: str = ""
     _random_delay_max: int = 180
     _cookie_source: str = "cookiecloud_first"
     _cookie: str = ""
@@ -91,6 +100,14 @@ class UGreenCheckin(_PluginBase):
     _run_lock: Optional[threading.Lock] = None
     _stop_event: Optional[threading.Event] = None
 
+    def _get_or_create_default_cron(self) -> str:
+        saved = self.get_data("default_cron")
+        if isinstance(saved, str) and saved.strip():
+            return saved.strip()
+        cron = generate_random_default_cron()
+        self.save_data("default_cron", cron)
+        return cron
+
     def init_plugin(self, config: Optional[dict] = None) -> None:
         config = dict(config or {})
         if self._stop_event is not None:
@@ -104,7 +121,8 @@ class UGreenCheckin(_PluginBase):
         self._notify_mode = (config.get("notify_mode") or "always").strip() or "always"
         self._notify_channel = (config.get("notify_channel") or "").strip()
         self._notify_mtype = (config.get("notify_mtype") or "Plugin").strip() or "Plugin"
-        self._cron = (config.get("cron") or "10 0 * * *").strip() or "10 0 * * *"
+        raw_cron = (config.get("cron") or "").strip()
+        self._cron = raw_cron or self._get_or_create_default_cron()
         self._random_delay_max = _safe_int(config.get("random_delay_max"), 180, 0, 1800)
         self._cookie_source = (config.get("cookie_source") or "cookiecloud_first").strip() or "cookiecloud_first"
         self._cookie = (config.get("cookie") or "").strip()
@@ -157,8 +175,9 @@ class UGreenCheckin(_PluginBase):
         try:
             trigger = CronTrigger.from_crontab(self._cron)
         except Exception as exc:
-            logger.warning(f"[UGreenCheckin] Cron 表达式无效 '{self._cron}'({exc})，回退默认 10 0 * * *")
-            trigger = CronTrigger.from_crontab("10 0 * * *")
+            fallback = self._get_or_create_default_cron()
+            logger.warning(f"[UGreenCheckin] Cron 表达式无效 '{self._cron}'({exc})，回退默认 {fallback}")
+            trigger = CronTrigger.from_crontab(fallback)
         return [
             {
                 "id": "UGreenCheckin_daily",
@@ -459,6 +478,7 @@ class UGreenCheckin(_PluginBase):
     # MoviePilot Plugin Configuration Form & Dashboard Page
     # ------------------------------------------------------------------
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
+        default_cron = self._cron or self._get_or_create_default_cron()
         cookie_source_items = [
             {"title": "CookieCloud 优先（推荐，过期兜底手动）", "value": "cookiecloud_first"},
             {"title": "手动 Cookie 优先（兜底 CookieCloud）", "value": "manual_first"},
@@ -540,7 +560,7 @@ class UGreenCheckin(_PluginBase):
                                                         "props": {
                                                             "type": "info",
                                                             "variant": "tonal",
-                                                            "text": "直接提取签到页 formhash 调用官方签到接口（action=sign）并复查连签/积分与官方月历，确保连续签到记录与官方月历准确点亮；默认每日 00:10 自动执行。",
+                                                            "text": "直接提取签到页 formhash 调用官方签到接口（action=sign）并复查连签/积分与官方月历，确保连续签到记录与官方月历准确点亮；首次安装自动在 00:13~05:45 之间生成随机默认时间。",
                                                         },
                                                     }
                                                 ],
@@ -559,8 +579,8 @@ class UGreenCheckin(_PluginBase):
                                                         "props": {
                                                             "model": "cron",
                                                             "label": "签到周期",
-                                                            "placeholder": "10 0 * * *",
-                                                            "hint": "默认每天 00:10（10 0 * * *）",
+                                                            "placeholder": default_cron,
+                                                            "hint": "首次安装自动在 00:13~05:45 随机生成（也可按需自定义）",
                                                             "persistent-hint": True,
                                                         },
                                                     }
@@ -805,7 +825,7 @@ class UGreenCheckin(_PluginBase):
             "notify_mode": "always",
             "notify_channel": "",
             "notify_mtype": "Plugin",
-            "cron": "10 0 * * *",
+            "cron": default_cron,
             "random_delay_max": 180,
             "cookie_source": "cookiecloud_first",
             "cookie": "",

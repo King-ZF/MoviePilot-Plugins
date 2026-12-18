@@ -149,7 +149,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import ugreencheckin as ugc_mod  # noqa: E402
-from ugreencheckin import UGreenCheckin  # noqa: E402
+from ugreencheckin import UGreenCheckin, generate_random_default_cron  # noqa: E402
 from ugreencheckin.client import (  # noqa: E402
     UGreenCheckinClient,
     extract_ugnas_cookie_from_map,
@@ -544,7 +544,15 @@ class TestUGreenPluginLifecycleAndSecurity(unittest.TestCase):
             plugin.post_message = lambda **kw: sent_messages.append(kw)
 
             form, defaults = plugin.get_form()
-            self.assertEqual(defaults["cron"], "10 0 * * *")
+            cron_parts = defaults["cron"].split()
+            self.assertEqual(len(cron_parts), 5)
+            self.assertEqual(cron_parts[2:], ["*", "*", "*"])
+            cron_min = int(cron_parts[1]) * 60 + int(cron_parts[0])
+            self.assertGreaterEqual(cron_min, 13)
+            self.assertLessEqual(cron_min, 5 * 60 + 45)
+            # Subsequent get_form() keeps the exact same generated default cron
+            _, defaults2 = plugin.get_form()
+            self.assertEqual(defaults2["cron"], defaults["cron"])
             self.assertEqual(defaults["cookie_source"], "cookiecloud_first")
             self.assertEqual(defaults["random_delay_max"], 180)
             self.assertTrue(form)
@@ -606,11 +614,43 @@ class TestUGreenPluginLifecycleAndSecurity(unittest.TestCase):
             for _, lmsg in log_records:
                 self.assertNotIn(secret_cookie_val, lmsg)
 
-            # clear_history resets switch & wipes storage
+            # clear_history resets switch & wipes storage without altering default_cron
+            saved_default_cron = plugin.get_data("default_cron")
             plugin.init_plugin({"enabled": True, "clear_history": True})
             self.assertEqual(plugin._cfg["clear_history"], False)
             self.assertEqual(plugin.get_data("history"), [])
             self.assertEqual(plugin.get_data("last_state"), {})
+            self.assertEqual(plugin.get_data("default_cron"), saved_default_cron)
+
+    def test_random_default_cron_bounds_stability_and_explicit_override(self):
+        generated = [generate_random_default_cron() for _ in range(200)]
+        for expr in generated:
+            parts = expr.split()
+            self.assertEqual(len(parts), 5)
+            self.assertEqual(parts[2:], ["*", "*", "*"])
+            minute, hour = int(parts[0]), int(parts[1])
+            self.assertTrue(0 <= minute <= 59)
+            self.assertTrue(0 <= hour <= 5)
+            total_min = hour * 60 + minute
+            self.assertGreaterEqual(total_min, 13)
+            self.assertLessEqual(total_min, 5 * 60 + 45)
+        self.assertGreater(len(set(generated)), 20)
+
+        # Fresh instance generates and persists one random cron; missing cron falls back to it
+        plugin = UGreenCheckin()
+        _, d1 = plugin.get_form()
+        _, d2 = plugin.get_form()
+        self.assertEqual(d1["cron"], d2["cron"])
+        plugin.init_plugin({"enabled": True})
+        svc = plugin.get_service()
+        self.assertEqual(len(svc), 1)
+        self.assertEqual(svc[0]["trigger"], ("cron", d1["cron"]))
+
+        # Explicit user cron overrides persisted default without losing persisted default_cron
+        plugin.init_plugin({"enabled": True, "cron": "10 0 * * *"})
+        svc_override = plugin.get_service()
+        self.assertEqual(svc_override[0]["trigger"], ("cron", "10 0 * * *"))
+        self.assertEqual(plugin.get_data("default_cron"), d1["cron"])
 
     def test_notify_mode_filtering_and_stop_interrupts_jitter(self):
         state = _MockUGNASState()
