@@ -54,11 +54,11 @@ def _safe_int(value: Any, default: int, min_val: int, max_val: int) -> int:
 
 
 class UGreenCheckin(_PluginBase):
-    """绿联私有云社区（club.ugnas.com）真·每日签到插件。"""
+    """绿联私有云社区（club.ugnas.com）每日自动签到插件。"""
 
     plugin_name = "绿联社区签到"
     plugin_desc = (
-        "绿联私有云社区（club.ugnas.com）真·每日签到：支持 CookieCloud 自动同步、"
+        "绿联私有云社区（club.ugnas.com）每日自动签到：支持 CookieCloud 自动同步、"
         "提取 formhash 直调官方签到接口、签到后页面复查核验、可视化签到月历与定向通知。"
     )
     plugin_icon = "https://raw.githubusercontent.com/ZACKLZ/MoviePilot-Plugins/main/icons/UGreenCheckin.png"
@@ -540,7 +540,7 @@ class UGreenCheckin(_PluginBase):
                                                         "props": {
                                                             "type": "info",
                                                             "variant": "tonal",
-                                                            "text": "直接提取签到页 formhash 调用官方签到接口（action=sign）并复查连签/积分与官方月历，真签到不断签；默认每日 00:10 自动执行。",
+                                                            "text": "直接提取签到页 formhash 调用官方签到接口（action=sign）并复查连签/积分与官方月历，确保连续签到记录与官方月历准确点亮；默认每日 00:10 自动执行。",
                                                         },
                                                     }
                                                 ],
