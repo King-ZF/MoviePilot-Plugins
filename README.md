@@ -19,6 +19,7 @@ https://github.com/ZACKLZ/MoviePilot-Plugins/
 |---|---|---|---|---|---|
 | <img src="icons/CloudAdultStrm.png" width="40" height="40" alt="CloudAdultStrm" /> | **115成人STRM管家** | `CloudAdultStrm` | `v2.1.11` | 免 FUSE 纯 WebDAV 云端清洗转移 + 空目录清理、Emby/Jellyfin 删片 4 重护栏联动清 115、AVdb LTX 破解洗版（智能退避接力 + 事件验收先立后破）、三端一致性巡检、独立渠道定向通知 | [查看完整文档 →](plugins.v2/cloudadultstrm/README.md) |
 | <img src="icons/UGreenCheckin.png" width="40" height="40" alt="UGreenCheckin" /> | **绿联社区签到** | `UGreenCheckin` | `v1.0.1` | 绿联私有云社区（`club.ugnas.com`）每日自动签到（提取 `formhash` 直调 `action=sign` + 签到后页面复查）、CookieCloud 自动同步、首次安装 `00:13~05:45` 随机默认定时 + 随机抖动、官方签到月历看板与定向通知 | [查看完整文档 →](plugins.v2/ugreencheckin/README.md) |
+| <img src="icons/CloudDrive2Notify.png" width="40" height="40" alt="CloudDrive2Notify" /> | **CloudDrive2 通知管家** | `CloudDrive2Notify` | `v1.0.0` | CloudDrive2 Webhook 文件/挂载实时通知、路径黑白名单与智能降噪（临时噪声/重复文件假改名/先增后删抵消）、双阈值防抖汇总、零依赖 gRPC-Web 一键同步 `webhook.toml`、连通/挂载/上传/备份 4 项主动健康巡检与双轨定向通知 | [查看完整文档 →](plugins.v2/clouddrive2notify/README.md) |
 
 ---
 
@@ -56,10 +57,14 @@ MoviePilot-Plugins/
 ├── package.v2.json                 # MoviePilot v2/v3 插件市场统一清单
 ├── icons/                          # 各插件专属图标
 │   ├── CloudAdultStrm.png
+│   ├── CloudDrive2Notify.png
 │   └── UGreenCheckin.png
 ├── plugins.v2/                     # 各插件源码与独立详细文档
 │   ├── cloudadultstrm/
 │   │   ├── README.md               # CloudAdultStrm 完整说明与配置指南
+│   │   └── ...
+│   ├── clouddrive2notify/
+│   │   ├── README.md               # CloudDrive2Notify 完整说明与配置指南
 │   │   └── ...
 │   └── ugreencheckin/
 │       ├── README.md               # UGreenCheckin 完整说明与配置指南
