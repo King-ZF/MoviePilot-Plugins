@@ -20,6 +20,7 @@ import re
 import sqlite3
 import threading
 import time
+import urllib.parse
 from datetime import datetime
 from pathlib import PurePosixPath
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
@@ -34,9 +35,30 @@ from .sanitizer import (
     parse_code,
 )
 
-MAX_SCAN_DEPTH = 12
+MAX_SCAN_DEPTH = 20
 PROTECTED_DIR_NAMES = {"quarantine", "@eadir", "#recycle", "$recycle.bin"}
-SIDECAR_DIR_NAMES = {"extrafanart", ".actors", "extrafanarts"}
+SIDECAR_DIR_NAMES = {"extrafanart", "extrafanarts", ".actors"}
+# Built-in excluded directory names (case-insensitive): trailers, art assets, previews.
+DEFAULT_EXCLUDE_DIR_NAMES = {
+    "trailers", "trailer", "backdrops", "backdrop", "extrafanart", "extrafanarts",
+    ".actors", "preview", "previews", "sample", "samples", "behind the scenes",
+    "behind_the_scenes", "花絮", "预告", "预告片", "海报", "剧照",
+} | PROTECTED_DIR_NAMES | SIDECAR_DIR_NAMES
+SUBTITLE_EXT = {".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx"}
+INCOMPLETE_SUFFIXES = (
+    ".part", ".tmp", ".crdownload", ".download", ".aria2", ".!qb", ".bc!",
+)
+NEW_VIDEO_TAG = "LTX"
+CN_SUB_MARK_RE = re.compile(
+    r"(?:^|[-_.\s])(?:C|CH|CHS|CHT|CHI|ZH|ZHS|ZHT|CN|SC|TC|SUB|"
+    r"中字|中文字幕|中文|字幕|简|繁|简体|繁体)(?=$|[-_.\s])",
+    re.I,
+)
+SUB_TAG_TOKENS = {
+    "c", "ch", "chs", "cht", "chi", "zh", "zhs", "zht", "cn", "sc", "tc", "sub",
+    "en", "eng", "jpn", "ja", "jap", "kor", "ko", "default", "forced", "sdh",
+    "中字", "中文字幕", "中文", "字幕", "简", "繁", "简体", "繁体",
+}
 DEFAULT_TARGET_KEYWORDS = "LTX,LTX破解"
 DEFAULT_OLD_CRACK_KEYWORDS = "-U,-UC,-URC,-UCR,破解,无码,无码破解,UNCENSORED,LEAK"
 
@@ -61,9 +83,10 @@ INFLIGHT_OR_DONE = (ST_EXECUTING, ST_COMPLETED, ST_RESTORED)
 STEP_MOVE_OLD = "move_old"
 STEP_MOVE_NEW = "move_new"
 STEP_VERIFY = "verify"
+STEP_SUBTITLES = "subtitles"
 STEP_ROLLBACK = "rollback"
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class CloudPathPolicyError(ValueError):
@@ -95,6 +118,56 @@ def normalize_cloud_path(raw: str) -> str:
     if any(p == ".." for p in parts):
         raise CloudPathPolicyError(f"云端路径禁止包含 '..'：{raw!r}")
     return "/" + "/".join(parts)
+
+
+def normalize_config_cloud_path(raw: str, dav_root_prefix: str = "") -> str:
+    """Normalize a user-configured cloud path into a WebDAV request path.
+
+    - Accepts full WebDAV URLs, percent-encoded Chinese/spaces, and Windows slashes.
+    - Strips an accidental '/dav' base path so it is never duplicated.
+    - If the CD2 WebDAV root is mapped to a cloud folder (e.g. /115open), the
+      configured ``dav_root_prefix`` is stripped once from full CD2 native paths,
+      so both '/115open/云下载/x' and '/云下载/x' resolve to the same WebDAV path.
+    """
+    text = str(raw or "").strip()
+    if not text:
+        raise CloudPathPolicyError("云端路径为空")
+    if re.match(r"^https?://", text, re.I):
+        text = urllib.parse.unquote(urllib.parse.urlparse(text).path or "")
+    elif "%" in text:
+        text = urllib.parse.unquote(text)
+    text = text.replace("\\", "/")
+    if text == "/dav" or text.startswith("/dav/"):
+        text = text[4:] or "/"
+    p = normalize_cloud_path(text)
+    prefix = str(dav_root_prefix or "").strip()
+    if prefix:
+        pre = normalize_cloud_path(prefix)
+        if pre != "/" and (p == pre or p.startswith(pre + "/")):
+            p = p[len(pre):] or "/"
+    return p
+
+
+def internal_to_cd2_path(path: str, cd2_root_prefix: str = "/115open") -> str:
+    """Convert an internal WebDAV path (relative to WebDAV root) to CD2 native path.
+
+    Never doubles an already-present CD2 root prefix.
+    """
+    p = normalize_cloud_path(path)
+    c = str(cd2_root_prefix or "").strip()
+    if not c:
+        return p
+    cp = normalize_cloud_path(c)
+    if cp == "/":
+        return p
+    if p == cp or p.startswith(cp + "/"):
+        return p
+    return normalize_cloud_path(cp + "/" + p.lstrip("/"))
+
+
+def to_cd2_path(path: str, dav_root_prefix: str = "", cd2_root_prefix: str = "/115open") -> str:
+    """Convert a configured/WebDAV path into the CD2 native path used by AVdb save_path."""
+    return internal_to_cd2_path(normalize_config_cloud_path(path, dav_root_prefix), cd2_root_prefix)
 
 
 def is_within(path: str, root: str) -> bool:
@@ -155,6 +228,61 @@ def build_backup_path(orig_path: str, target_root: str, backup_root: str) -> str
     return normalize_cloud_path(backup_root.rstrip("/") + "/" + "/".join(rel_parts))
 
 
+def resolve_exclude_dirs(
+    target_root: str,
+    raw_entries: Iterable[str],
+    dav_root_prefix: str = "",
+) -> List[str]:
+    """Resolve configured exclude dirs (multi-line/comma) into strict descendants of target_root.
+
+    Accepts:
+    - absolute WebDAV paths under target_root
+    - paths relative to target_root (e.g. '日本-LTX' or '日本-LTX/子目录')
+    - '<target_basename>/<subdir>' (e.g. '日本-1080/日本-LTX' when target ends with 日本-1080)
+    Entries must stay strictly inside target_root; the target root or its ancestors are rejected.
+    """
+    target = normalize_cloud_path(target_root)
+    target_parts = [x for x in target.strip("/").split("/") if x]
+    out: List[str] = []
+    seen = set()
+    for raw in raw_entries or []:
+        if raw is None:
+            continue
+        for piece in re.split(r"[\r\n,，;；]+", str(raw)):
+            entry = piece.strip()
+            if not entry or entry.startswith("#"):
+                continue
+            is_abs = (
+                entry.startswith("/")
+                or entry.startswith("\\")
+                or bool(re.match(r"^https?://", entry, re.I))
+            )
+            p = normalize_config_cloud_path(entry, dav_root_prefix)
+            if p == "/" or p == target or is_within(target, p):
+                raise CloudPathPolicyError(f"排除目录不能是网盘根目录、目标目录本身或其上级：{entry}")
+            if is_strict_descendant(p, target):
+                resolved = p
+            elif is_abs:
+                raise CloudPathPolicyError(f"绝对路径排除目录不在目标目录内：{entry}")
+            else:
+                rel_parts = [x for x in p.strip("/").split("/") if x]
+                if (
+                    len(rel_parts) > 1
+                    and target_parts
+                    and rel_parts[0] == target_parts[-1]
+                ):
+                    candidate = normalize_cloud_path(target + "/" + "/".join(rel_parts[1:]))
+                else:
+                    candidate = normalize_cloud_path(target + "/" + "/".join(rel_parts))
+                if not is_strict_descendant(candidate, target):
+                    raise CloudPathPolicyError(f"排除目录必须位于目标目录内部：{entry}")
+                resolved = candidate
+            if resolved not in seen:
+                seen.add(resolved)
+                out.append(resolved)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Version / filename inspection
 # ---------------------------------------------------------------------------
@@ -211,6 +339,232 @@ def derive_media_code(
     return None
 
 
+def inspect_media_code(
+    name: str,
+    parent_names: Iterable[str],
+    region: str = "JP",
+    keep_tokens: Optional[Iterable[str]] = None,
+) -> Tuple[Optional[str], str]:
+    """Resolve code from filename first, then parent directories.
+
+    Returns (code, conflict_reason). If the filename code and the nearest parent
+    directory code both exist and disagree, returns (None, conflict_reason) so the
+    caller can skip the file and record why.
+    """
+    file_code = parse_code(name, region)
+    parent_code: Optional[str] = None
+    parent_source = ""
+    for parent in reversed(list(parent_names)):
+        code = parent_is_code_folder(parent, region, keep_tokens) or parse_code(parent, region)
+        if code:
+            parent_code = code
+            parent_source = parent
+            break
+    if file_code and parent_code and file_code.upper() != parent_code.upper():
+        return None, (
+            f"文件名标识符 {file_code} 与父目录标识符 {parent_code}"
+            f"（{parent_source}）冲突"
+        )
+    return (file_code or parent_code), ""
+
+
+def build_new_video_name(
+    code: str,
+    candidate_name: str,
+    has_chinese_sub: bool = False,
+    fallback_name: str = "",
+) -> str:
+    """Canonical new-version filename: 番号-LTX.ext / 番号-LTX-C.ext."""
+    ext = PurePosixPath(candidate_name).suffix
+    if ext.lower() not in VIDEO_EXT:
+        ext = PurePosixPath(fallback_name).suffix
+    if ext.lower() not in VIDEO_EXT:
+        ext = ".mp4"
+    tag = f"{NEW_VIDEO_TAG}-C" if has_chinese_sub else NEW_VIDEO_TAG
+    return f"{str(code).strip().upper()}-{tag}{ext}"
+
+
+def _is_subtitle_tag_token(token: str) -> bool:
+    t = str(token or "").strip().casefold()
+    if not t:
+        return False
+    if any(ch.isdigit() for ch in t):
+        return False
+    if t in {"ltx", "leak", "uncensored", "hack", "crack", "破解", "无码"}:
+        return False
+    if t in SUB_TAG_TOKENS:
+        return True
+    if t in {"english", "chinese", "japanese", "subtitle"}:
+        return True
+    return bool(re.fullmatch(r"[a-z]{2,3}(?:-[a-z]{2,4})?", t))
+
+
+def subtitle_matches_video(video_name: str, subtitle_name: str) -> bool:
+    """True only when an external subtitle is clearly associated with the video.
+
+    Clear association = exact same stem, or same stem plus language/type tokens
+    (e.g. .chs / .zh-CN / .简体 / -C). Unrelated files stay untouched.
+    """
+    sub_path = PurePosixPath(subtitle_name)
+    if sub_path.suffix.lower() not in SUBTITLE_EXT:
+        return False
+    vstem = PurePosixPath(video_name).stem.casefold()
+    sstem = sub_path.stem.casefold()
+    if not vstem or not sstem:
+        return False
+    if sstem == vstem:
+        return True
+    for sep in (".", "-", "_", " "):
+        prefix = vstem + sep
+        if sstem.startswith(prefix):
+            remainder = sstem[len(prefix):]
+            tokens = [t for t in re.split(r"[-_.\s]+", remainder) if t]
+            if tokens and all(_is_subtitle_tag_token(t) for t in tokens):
+                return True
+    return False
+
+
+def build_new_subtitle_name(
+    old_video_name: str,
+    new_video_name: str,
+    subtitle_name: str,
+) -> Optional[str]:
+    """Map subtitle filename from old video stem to new video stem, preserving suffix tags."""
+    sub_path = PurePosixPath(subtitle_name)
+    if sub_path.suffix.lower() not in SUBTITLE_EXT:
+        return None
+    old_stem = PurePosixPath(old_video_name).stem
+    new_stem = PurePosixPath(new_video_name).stem
+    sub_stem = sub_path.stem
+    old_cf = old_stem.casefold()
+    sub_cf = sub_stem.casefold()
+    if not old_stem or not sub_stem:
+        return None
+    if sub_cf == old_cf:
+        remainder = ""
+    elif sub_cf.startswith(old_cf + ".") or sub_cf.startswith(old_cf + "-") or sub_cf.startswith(old_cf + "_") or sub_cf.startswith(old_cf + " "):
+        remainder = sub_stem[len(old_stem):]
+    else:
+        return None
+    return f"{new_stem}{remainder}{sub_path.suffix}"
+
+
+def candidate_has_chinese_subtitle(candidate_name: str, related_subtitle_names: Iterable[str] = ()) -> bool:
+    """Confirm Chinese subtitles for the candidate itself (never from the old filename)."""
+    if CN_SUB_MARK_RE.search(PurePosixPath(candidate_name).stem):
+        return True
+    for sub_name in related_subtitle_names or []:
+        if PurePosixPath(sub_name).suffix.lower() not in SUBTITLE_EXT:
+            continue
+        if CN_SUB_MARK_RE.search(PurePosixPath(sub_name).stem):
+            return True
+    return False
+
+
+def build_subtitle_plan(
+    video: dict,
+    new_video_name: str,
+    parent_subtitles: Iterable[dict],
+    other_parent_videos: Iterable[dict] = (),
+    rename_enabled: bool = True,
+    existing_target_paths: Optional[Iterable[str]] = None,
+) -> List[dict]:
+    """Plan safe subtitle renames/keeps for one clear associated video.
+
+    Every returned item records old_path/new_path/action/reason for persistence.
+    """
+    parent = normalize_cloud_path(video.get("orig_parent") or str(PurePosixPath(video["path"]).parent))
+    old_video_name = video.get("name") or PurePosixPath(video["path"]).name
+    existing = set(existing_target_paths or ())
+    others = list(other_parent_videos or [])
+    plans: List[dict] = []
+    for sub in parent_subtitles:
+        sub_name = sub.get("name") or PurePosixPath(sub["path"]).name
+        sub_path = sub.get("path") or normalize_cloud_path(parent + "/" + sub_name)
+        if not subtitle_matches_video(old_video_name, sub_name):
+            continue
+        # Never touch a subtitle that could belong to another video in the same folder.
+        ambiguous = any(
+            subtitle_matches_video(v.get("name") or PurePosixPath(v["path"]).name, sub_name)
+            for v in others
+        )
+        if ambiguous:
+            plans.append(
+                {
+                    "old_path": sub_path,
+                    "new_path": "",
+                    "action": "keep",
+                    "reason": "字幕可关联同目录多个视频，保留原名待人工确认",
+                }
+            )
+            continue
+        new_sub_name = build_new_subtitle_name(old_video_name, new_video_name, sub_name)
+        if not new_sub_name:
+            continue
+        new_sub_path = normalize_cloud_path(parent + "/" + new_sub_name)
+        if not rename_enabled:
+            plans.append(
+                {
+                    "old_path": sub_path,
+                    "new_path": new_sub_path,
+                    "action": "keep",
+                    "reason": "未启用外挂字幕重命名，保留原名",
+                }
+            )
+            continue
+        if new_sub_path == sub_path:
+            plans.append(
+                {
+                    "old_path": sub_path,
+                    "new_path": new_sub_path,
+                    "action": "keep",
+                    "reason": "字幕名称已与新版匹配，无需移动",
+                }
+            )
+            continue
+        if new_sub_path in existing:
+            plans.append(
+                {
+                    "old_path": sub_path,
+                    "new_path": new_sub_path,
+                    "action": "keep",
+                    "reason": f"目标字幕文件名已存在（禁止覆盖）：{PurePosixPath(new_sub_path).name}",
+                }
+            )
+            continue
+        plans.append(
+            {
+                "old_path": sub_path,
+                "new_path": new_sub_path,
+                "action": "rename",
+                "reason": "同名关联字幕，替换后按新版名称重命名（时间轴兼容性需下游刮削核验）",
+            }
+        )
+    return plans
+
+
+def summarize_subtitle_plan(plans: Iterable[dict]) -> Tuple[str, str]:
+    """Return (status, detail) summarizing planned/executed subtitle actions."""
+    items = list(plans or [])
+    if not items:
+        return "none", "无明确关联的外挂字幕"
+    rename_n = sum(1 for p in items if p.get("action") == "rename")
+    keep_n = len(items) - rename_n
+    parts = []
+    if rename_n:
+        parts.append(f"拟重命名 {rename_n} 个外挂字幕")
+    if keep_n:
+        parts.append(f"保留原字幕 {keep_n} 个")
+        reasons = [
+            str(p.get("reason") or "").strip()
+            for p in items
+            if p.get("action") != "rename" and str(p.get("reason") or "").strip()
+        ]
+        if reasons:
+            parts[-1] += f"（{reasons[0]}）"
+    return ("planned" if rename_n else "kept"), "；".join(parts)
+
+
 def _format_ts(ts: float) -> str:
     try:
         return datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d %H:%M:%S")
@@ -225,8 +579,9 @@ def _format_ts(ts: float) -> str:
 _TASK_COLUMNS = [
     "media_key", "target_root", "orig_path", "orig_parent", "orig_name",
     "orig_size", "orig_mtime", "orig_etag", "orig_version",
-    "candidate_path", "candidate_size", "candidate_name",
-    "backup_path", "new_path", "status", "step", "skip_reason", "detail",
+    "candidate_path", "candidate_size", "candidate_name", "expected_size",
+    "backup_path", "new_path", "subtitle_plan", "subtitle_status", "subtitle_detail",
+    "status", "step", "skip_reason", "detail",
     "attempts", "submitted_tid", "updated_at",
 ]
 
@@ -265,8 +620,12 @@ class CloudUpgradeStore:
                     candidate_path TEXT NOT NULL DEFAULT '',
                     candidate_size INTEGER NOT NULL DEFAULT 0,
                     candidate_name TEXT NOT NULL DEFAULT '',
+                    expected_size INTEGER NOT NULL DEFAULT 0,
                     backup_path TEXT NOT NULL DEFAULT '',
                     new_path TEXT NOT NULL DEFAULT '',
+                    subtitle_plan TEXT NOT NULL DEFAULT '[]',
+                    subtitle_status TEXT NOT NULL DEFAULT '',
+                    subtitle_detail TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL,
                     step TEXT NOT NULL DEFAULT '',
                     skip_reason TEXT NOT NULL DEFAULT '',
@@ -297,6 +656,10 @@ class CloudUpgradeStore:
                     ("submitted_tid", "INTEGER NOT NULL DEFAULT 0"),
                     ("orig_etag", "TEXT NOT NULL DEFAULT ''"),
                     ("orig_mtime", "REAL NOT NULL DEFAULT 0"),
+                    ("expected_size", "INTEGER NOT NULL DEFAULT 0"),
+                    ("subtitle_plan", "TEXT NOT NULL DEFAULT '[]'"),
+                    ("subtitle_status", "TEXT NOT NULL DEFAULT ''"),
+                    ("subtitle_detail", "TEXT NOT NULL DEFAULT ''"),
                 ):
                     if col not in existing:
                         con.execute(f"ALTER TABLE cu_tasks ADD COLUMN {col} {ddl}")
@@ -352,7 +715,8 @@ class CloudUpgradeStore:
                     UPDATE cu_tasks SET
                         media_key=?, orig_parent=?, orig_name=?, orig_size=?, orig_mtime=?,
                         orig_etag=?, orig_version=?, candidate_path=?, candidate_size=?,
-                        candidate_name=?, backup_path=?, new_path=?, status=?, step=?,
+                        candidate_name=?, backup_path=?, new_path=?, subtitle_plan=?,
+                        subtitle_status=?, subtitle_detail=?, status=?, step=?,
                         skip_reason=?, detail=?, updated_at=?
                     WHERE id=?
                     """,
@@ -369,6 +733,9 @@ class CloudUpgradeStore:
                         item.get("candidate_name", ""),
                         item.get("backup_path", ""),
                         item.get("new_path", ""),
+                        item.get("subtitle_plan", "[]"),
+                        item.get("subtitle_status", ""),
+                        item.get("subtitle_detail", ""),
                         item.get("status", ST_SKIP),
                         item.get("step", ""),
                         item.get("skip_reason", ""),
@@ -386,9 +753,10 @@ class CloudUpgradeStore:
                 INSERT INTO cu_tasks
                     (media_key, target_root, orig_path, orig_parent, orig_name, orig_size,
                      orig_mtime, orig_etag, orig_version, candidate_path, candidate_size,
-                     candidate_name, backup_path, new_path, status, step, skip_reason,
+                     candidate_name, expected_size, backup_path, new_path, subtitle_plan,
+                     subtitle_status, subtitle_detail, status, step, skip_reason,
                      detail, attempts, submitted_tid, created_at, updated_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     item.get("media_key", ""),
@@ -403,8 +771,12 @@ class CloudUpgradeStore:
                     item.get("candidate_path", ""),
                     int(item.get("candidate_size", 0) or 0),
                     item.get("candidate_name", ""),
+                    int(item.get("expected_size", 0) or 0),
                     item.get("backup_path", ""),
                     item.get("new_path", ""),
+                    item.get("subtitle_plan", "[]"),
+                    item.get("subtitle_status", ""),
+                    item.get("subtitle_detail", ""),
                     item.get("status", ST_SKIP),
                     item.get("step", ""),
                     item.get("skip_reason", ""),
@@ -423,6 +795,30 @@ class CloudUpgradeStore:
         with self._lock, self._connect() as con:
             row = con.execute("SELECT * FROM cu_tasks WHERE id=?", (int(task_id),)).fetchone()
             return dict(row) if row else None
+
+    def get_task_by_orig(self, target_root: str, orig_path: str) -> Optional[dict]:
+        with self._lock, self._connect() as con:
+            row = con.execute(
+                "SELECT * FROM cu_tasks WHERE target_root=? AND orig_path=?",
+                (target_root, orig_path),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def find_submitted_for_media(
+        self, media_key: str, target_root: str, exclude_id: Optional[int] = None
+    ) -> Optional[dict]:
+        if not media_key:
+            return None
+        with self._lock, self._connect() as con:
+            rows = con.execute(
+                "SELECT * FROM cu_tasks WHERE media_key=? AND target_root=? "
+                "AND submitted_tid > 0 ORDER BY id",
+                (media_key.upper(), target_root),
+            ).fetchall()
+            for r in rows:
+                if exclude_id is None or int(r["id"]) != int(exclude_id):
+                    return dict(r)
+            return None
 
     def update_task(self, task_id: int, **fields) -> None:
         safe = {k: v for k, v in fields.items() if k in _TASK_COLUMNS}
@@ -501,13 +897,16 @@ class CloudScanReport:
         self.total_files = 0
         self.video_files = 0
         self.non_video_files = 0
+        self.excluded_dirs = 0
         self.up_to_date = 0
         self.pending = 0
         self.ready = 0
         self.needs_review = 0
         self.skipped = 0
+        self.duplicate_codes = 0
         self.candidates_found = 0
         self.submitted_downloads = 0
+        self.subtitles_planned = 0
         self.errors = 0
         self.events: List[dict] = []
 
@@ -516,13 +915,16 @@ class CloudScanReport:
             "total_files": self.total_files,
             "video_files": self.video_files,
             "non_video_files": self.non_video_files,
+            "excluded_dirs": self.excluded_dirs,
             "up_to_date": self.up_to_date,
             "pending": self.pending,
             "ready": self.ready,
             "needs_review": self.needs_review,
             "skipped": self.skipped,
+            "duplicate_codes": self.duplicate_codes,
             "candidates_found": self.candidates_found,
             "submitted_downloads": self.submitted_downloads,
+            "subtitles_planned": self.subtitles_planned,
             "errors": self.errors,
         }
 
@@ -556,6 +958,10 @@ class CloudUpgrader:
         avdb=None,
         downloader: str = "clouddrive",
         submit_candidates: bool = False,
+        exclude_dirs: Optional[Iterable[str]] = None,
+        dav_root_prefix: str = "",
+        cd2_root_prefix: str = "/115open",
+        rename_subtitles: bool = True,
         logger_fn: Optional[Callable[[str], None]] = None,
         should_stop_fn: Optional[Callable[[], bool]] = None,
     ) -> None:
@@ -581,12 +987,37 @@ class CloudUpgrader:
         self.avdb = avdb
         self.downloader = (downloader or "clouddrive").strip()
         self.submit_candidates = bool(submit_candidates)
+        self.rename_subtitles = bool(rename_subtitles)
+        self.dav_root_prefix = self._normalize_prefix(dav_root_prefix)
+        self.cd2_root_prefix = self._normalize_prefix(cd2_root_prefix)
         self._log = logger_fn or (lambda msg: None)
         self._should_stop = should_stop_fn or (lambda: False)
-        self.roots = validate_cloud_upgrade_roots(target_root, temp_root, backup_root)
+        t_root = normalize_config_cloud_path(target_root, self.dav_root_prefix)
+        tm_root = normalize_config_cloud_path(temp_root, self.dav_root_prefix)
+        b_root = normalize_config_cloud_path(backup_root, self.dav_root_prefix)
+        self.roots = validate_cloud_upgrade_roots(t_root, tm_root, b_root)
         self.target_root = self.roots["target"]
         self.temp_root = self.roots["temp"]
         self.backup_root = self.roots["backup"]
+        self.exclude_roots = resolve_exclude_dirs(
+            self.target_root, exclude_dirs or [], self.dav_root_prefix
+        )
+        self._scan_target_paths: set = set()
+        self._scan_videos_by_parent: Dict[str, List[dict]] = {}
+        self._scan_subs_by_parent: Dict[str, List[dict]] = {}
+        self._scan_temp_subs_by_parent: Dict[str, List[dict]] = {}
+
+    @staticmethod
+    def _normalize_prefix(raw: str) -> str:
+        text = str(raw or "").strip()
+        if not text:
+            return ""
+        p = normalize_cloud_path(text)
+        return "" if p == "/" else p
+
+    def cd2_save_path(self, path: str) -> str:
+        """CD2 native path for AVdb save_path (never doubles /115open)."""
+        return internal_to_cd2_path(path, self.cd2_root_prefix)
 
     @staticmethod
     def _parse_tokens(raw) -> List[str]:
@@ -595,7 +1026,7 @@ class CloudUpgrader:
         return [t.strip() for t in str(raw or "").replace("，", ",").split(",") if t.strip()]
 
     def _pace(self) -> None:
-        if self.request_interval > 0 and not self.dry_run:
+        if self.request_interval > 0:
             time.sleep(self.request_interval)
 
     # -- WebDAV helpers --------------------------------------------------
@@ -606,37 +1037,74 @@ class CloudUpgrader:
             self._log(f"[CloudUpgrade] STAT_FAIL {path}: {exc}")
             raise
 
-    def _walk_videos(self, root: str, skip_roots: Iterable[str]) -> List[dict]:
+    def _walk_files(self, root: str, skip_roots: Iterable[str] = ()) -> Tuple[List[dict], int, int]:
+        """List files recursively once per directory; skip excluded subtrees entirely."""
         skip = [normalize_cloud_path(s) for s in skip_roots if s]
+        exclude = list(self.exclude_roots)
         files: List[dict] = []
+        excluded_dirs = 0
+        failures = 0
+        consecutive_failures = 0
         stack: List[Tuple[str, int]] = [(normalize_cloud_path(root), 0)]
+        visited = set()
         while stack:
             cur, depth = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
             if self._should_stop():
                 break
             if depth > MAX_SCAN_DEPTH:
                 continue
+            self._pace()
             try:
                 rows = self.dav.propfind(cur, depth="1")
+                consecutive_failures = 0
             except Exception as exc:
+                failures += 1
+                consecutive_failures += 1
                 self._log(f"[CloudUpgrade] LIST_FAIL {cur}: {exc}")
+                msg = str(exc)
+                if "HTTP 401" in msg or "HTTP 403" in msg:
+                    self.store.set_paused(True)
+                    self._log("[CloudUpgrade] WebDAV 认证/权限异常，已暂停云端洗版任务")
+                    break
+                if consecutive_failures >= self.breaker_threshold:
+                    self.store.set_paused(True)
+                    self._log("[CloudUpgrade] 连续读取失败达到熔断阈值，已暂停并停止本次目录遍历")
+                    break
                 continue
             norm_cur = cur.rstrip("/")
             for row in rows:
-                path = normalize_cloud_path(row.get("path") or "")
+                try:
+                    path = normalize_cloud_path(row.get("path") or "")
+                except CloudPathPolicyError:
+                    continue
                 if path.rstrip("/") == norm_cur:
                     continue
-                if any(is_within(path, s) for s in skip):
-                    continue
                 name = row.get("name") or PurePosixPath(path).name
-                if name in SKIP_NAMES or name.startswith("."):
-                    continue
-                if row.get("is_dir"):
-                    low = name.lower()
-                    if low in SIDECAR_DIR_NAMES or low in PROTECTED_DIR_NAMES:
+                is_dir = bool(row.get("is_dir"))
+                if is_dir:
+                    if any(is_within(path, s) for s in skip):
+                        continue
+                    if any(is_within(path, s) for s in exclude):
+                        excluded_dirs += 1
+                        continue
+                    if (
+                        name in SKIP_NAMES
+                        or name.startswith(".")
+                        or name.casefold() in DEFAULT_EXCLUDE_DIR_NAMES
+                    ):
+                        excluded_dirs += 1
                         continue
                     if self.recursive:
                         stack.append((path, depth + 1))
+                    continue
+                if any(is_within(path, s) for s in skip):
+                    continue
+                if any(is_within(path, s) for s in exclude):
+                    continue
+                if name in SKIP_NAMES or name.startswith("."):
                     continue
                 files.append(
                     {
@@ -648,14 +1116,15 @@ class CloudUpgrader:
                         "etag": str(row.get("etag") or ""),
                     }
                 )
-        return files
+        return files, excluded_dirs, failures
 
-    def _move_no_overwrite(self, src: str, dest: str) -> None:
+    def _move_no_overwrite(self, src: str, dest: str, prechecked: bool = False) -> None:
         """Pre-check destination absence, then server-enforced Overwrite:F MOVE + verify."""
-        if self._stat(dest) is not None:
-            raise CloudUpgradeError(f"目标已存在，禁止覆盖：{dest}")
-        if self._stat(src) is None:
-            raise CloudUpgradeError(f"源文件不存在：{src}")
+        if not prechecked:
+            if self._stat(dest) is not None:
+                raise CloudUpgradeError(f"目标已存在，禁止覆盖：{dest}")
+            if self._stat(src) is None:
+                raise CloudUpgradeError(f"源文件不存在：{src}")
         self._pace()
         self.dav.move_file(src, dest, dry_run=False)
         if self._stat(dest) is None:
@@ -691,16 +1160,54 @@ class CloudUpgrader:
     def scan(self) -> CloudScanReport:
         report = CloudScanReport()
         self.store.set_meta("last_scan_at", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-        target_files = self._walk_videos(self.target_root, skip_roots=[self.temp_root, self.backup_root])
-        temp_files = self._walk_videos(self.temp_root, skip_roots=[self.target_root, self.backup_root])
+        target_files, target_excluded, target_list_errors = self._walk_files(
+            self.target_root, skip_roots=[self.temp_root, self.backup_root]
+        )
+        temp_files, _, temp_list_errors = self._walk_files(
+            self.temp_root, skip_roots=[self.target_root, self.backup_root]
+        )
         report.total_files = len(target_files) + len(temp_files)
+        report.excluded_dirs = target_excluded
+        report.errors += target_list_errors + temp_list_errors
 
-        # Candidate index (temp -> code -> [file])
+        # Snapshot maps (target subtitles/videos by folder; temp subtitles for candidate C confirmation)
+        videos_by_parent: Dict[str, List[dict]] = {}
+        subs_by_parent: Dict[str, List[dict]] = {}
+        target_videos: List[dict] = []
+        self._scan_target_paths = {f["path"] for f in target_files}
+        for f in target_files:
+            ext = PurePosixPath(f["name"]).suffix.lower()
+            parent_v = videos_by_parent.setdefault(f["parent"], [])
+            if ext in VIDEO_EXT:
+                target_videos.append(f)
+                parent_v.append(f)
+            else:
+                report.non_video_files += 1
+                if ext in SUBTITLE_EXT:
+                    subs_by_parent.setdefault(f["parent"], []).append(f)
+        temp_subs_by_parent: Dict[str, List[dict]] = {}
+        for f in temp_files:
+            if PurePosixPath(f["name"]).suffix.lower() in SUBTITLE_EXT:
+                temp_subs_by_parent.setdefault(f["parent"], []).append(f)
+        self._scan_videos_by_parent = videos_by_parent
+        self._scan_subs_by_parent = subs_by_parent
+        self._scan_temp_subs_by_parent = temp_subs_by_parent
+
+        # Candidate index (temp -> code -> [file]); only complete target-version videos qualify
         candidates: Dict[str, List[dict]] = {}
         for f in temp_files:
-            parent_names = self._relative_parents(self.temp_root, f["path"])[:-1]
-            code = derive_media_code(f["name"], parent_names, self.region, self.keep_tokens)
-            if not code:
+            ext = PurePosixPath(f["name"]).suffix.lower()
+            if ext not in VIDEO_EXT:
+                continue
+            if int(f.get("size") or 0) <= 0:
+                continue
+            if f["name"].lower().endswith(INCOMPLETE_SUFFIXES):
+                continue
+            parent_names = self._relative_parents(self.temp_root, f["path"])
+            code, conflict = inspect_media_code(
+                f["name"], parent_names, self.region, self.keep_tokens
+            )
+            if conflict or not code:
                 continue
             if classify_cloud_version(f["name"], self.target_kw, self.old_crack_kw) != "target":
                 continue
@@ -711,14 +1218,13 @@ class CloudUpgrader:
 
         # Pass 1: classify all video files in target
         records: List[dict] = []
-        for f in target_files:
+        for f in target_videos:
             ext = PurePosixPath(f["name"]).suffix.lower()
-            if ext not in VIDEO_EXT:
-                report.non_video_files += 1
-                continue
             report.video_files += 1
-            parent_names = self._relative_parents(self.target_root, f["path"])[:-1]
-            code = derive_media_code(f["name"], parent_names, self.region, self.keep_tokens)
+            parent_names = self._relative_parents(self.target_root, f["path"])
+            code, conflict = inspect_media_code(
+                f["name"], parent_names, self.region, self.keep_tokens
+            )
             rec = {
                 "media_key": (code or "").upper(),
                 "target_root": self.target_root,
@@ -732,13 +1238,19 @@ class CloudUpgrader:
                 "status": ST_PENDING,
                 "skip_reason": "",
                 "detail": "",
+                "subtitle_plan": "[]",
+                "subtitle_status": "",
+                "subtitle_detail": "",
             }
             junk = is_junk_file(
                 f["name"], ext, f["size"], code,
                 region=self.region, small_ad_mb=self.small_ad_mb,
                 extra_junk_keywords=self.extra_junk_keywords,
             )
-            if junk:
+            if conflict:
+                rec["status"] = ST_SKIP
+                rec["skip_reason"] = conflict
+            elif junk:
                 rec["status"] = ST_SKIP
                 rec["skip_reason"] = "疑似广告或杂文件（不处理）"
             elif not code:
@@ -749,11 +1261,12 @@ class CloudUpgrader:
                 rec["skip_reason"] = "多分段视频（PART/CD），需人工确认"
             records.append(rec)
 
-        # Pass 2: group by code to detect multiple-file conflicts
+        # Pass 2: group by code to detect multiple-file conflicts (global within target)
         by_code: Dict[str, List[dict]] = {}
         for rec in records:
             if rec["media_key"]:
                 by_code.setdefault(rec["media_key"], []).append(rec)
+        report.duplicate_codes = sum(1 for recs in by_code.values() if len(recs) > 1)
 
         for code, recs in by_code.items():
             if len(recs) <= 1:
@@ -799,11 +1312,23 @@ class CloudUpgrader:
                         rec["skip_reason"] = f"存在 {len(cands)} 个候选文件，需人工确认"
                     else:
                         cand = cands[0]
-                        try:
-                            self._plan_candidate(rec, cand)
-                        except Exception as exc:
-                            rec["status"] = ST_NEEDS_REVIEW
-                            rec["skip_reason"] = f"候选校验失败：{exc}"
+                        existing = self.store.get_task_by_orig(self.target_root, rec["orig_path"])
+                        expected_size = int((existing or {}).get("expected_size") or 0)
+                        cand_size = int(cand.get("size") or 0)
+                        if expected_size > 0 and cand_size != expected_size:
+                            rec["status"] = ST_PENDING
+                            rec["skip_reason"] = (
+                                f"候选文件尚未下载完整：实际 {cand_size} 字节与 AVdb 预期"
+                                f" {expected_size} 字节不一致"
+                            )
+                            rec["detail"] = "等待临时目录中的候选文件完整落盘后再匹配，绝不使用未完成文件替换"
+                        else:
+                            try:
+                                self._plan_candidate(rec, cand)
+                                report.subtitles_planned += int(rec.pop("_subtitle_renames", 0))
+                            except Exception as exc:
+                                rec["status"] = ST_NEEDS_REVIEW
+                                rec["skip_reason"] = f"候选校验失败：{exc}"
             # Dedup against an existing active task in the store (same media key)
             if code and rec["status"] in (ST_READY, ST_CONFIRMED):
                 active = self.store.find_active_for_media(code, self.target_root)
@@ -867,46 +1392,94 @@ class CloudUpgrader:
     def _plan_candidate(self, rec: dict, cand: dict) -> None:
         if not is_strict_descendant(cand["path"], self.temp_root):
             raise CloudPathPolicyError("候选文件不在临时目录内")
-        dest = normalize_cloud_path(rec["orig_parent"] + "/" + cand["name"])
-        if dest != rec["orig_path"] and self._stat(dest) is not None:
-            raise CloudUpgradeError(f"目标目录已存在同名文件：{dest}")
+        temp_parent = cand.get("parent") or str(PurePosixPath(cand["path"]).parent)
+        temp_sibs = self._scan_temp_subs_by_parent.get(temp_parent, [])
+        related_names = [
+            s["name"] for s in temp_sibs if subtitle_matches_video(cand["name"], s["name"])
+        ]
+        has_cn_sub = candidate_has_chinese_subtitle(cand["name"], related_names)
+        new_name = build_new_video_name(
+            rec["media_key"], cand["name"], has_chinese_sub=has_cn_sub, fallback_name=rec["orig_name"]
+        )
+        dest = normalize_cloud_path(rec["orig_parent"] + "/" + new_name)
+        if dest != rec["orig_path"]:
+            exists = (
+                dest in self._scan_target_paths
+                if self._scan_target_paths
+                else (self._stat(dest) is not None)
+            )
+            if exists:
+                raise CloudUpgradeError(f"目标文件名冲突（禁止覆盖）：{PurePosixPath(dest).name}")
         backup = build_backup_path(rec["orig_path"], self.target_root, self.backup_root)
         if self._stat(backup) is not None:
             raise CloudUpgradeError(f"备份目录已存在同名文件：{backup}")
+        video_ctx = {
+            "path": rec["orig_path"],
+            "name": rec["orig_name"],
+            "orig_parent": rec["orig_parent"],
+        }
+        parent_videos = self._scan_videos_by_parent.get(rec["orig_parent"], [])
+        other_videos = [v for v in parent_videos if v["path"] != rec["orig_path"]]
+        plans = build_subtitle_plan(
+            video_ctx,
+            new_name,
+            self._scan_subs_by_parent.get(rec["orig_parent"], []),
+            other_parent_videos=other_videos,
+            rename_enabled=self.rename_subtitles,
+            existing_target_paths=self._scan_target_paths,
+        )
+        sub_status, sub_detail = summarize_subtitle_plan(plans)
         rec["candidate_path"] = cand["path"]
         rec["candidate_size"] = int(cand["size"] or 0)
         rec["candidate_name"] = cand["name"]
         rec["backup_path"] = backup
         rec["new_path"] = dest
+        rec["subtitle_plan"] = json.dumps(plans, ensure_ascii=False)
+        rec["subtitle_status"] = sub_status
+        rec["subtitle_detail"] = sub_detail
+        rec["_subtitle_renames"] = sum(1 for p in plans if p.get("action") == "rename")
         rec["status"] = ST_READY if self.require_manual_confirm else ST_CONFIRMED
         rec["skip_reason"] = ""
+        cn_note = "（新版确认含中文字幕）" if has_cn_sub else "（未确认新版中文字幕，命名不带 -C）"
         rec["detail"] = (
             f"{'待人工确认' if self.require_manual_confirm else '已自动确认'}："
-            f"拟将旧文件移入备份 {backup}，再将候选 {cand['name']} 移入 {rec['orig_parent']}"
+            f"旧文件将移入备份 {backup}，候选 {cand['name']} 将命名为 {new_name} 放入原父目录"
+            f"{cn_note}；{sub_detail}"
         )
 
     def _submit_missing_candidates(self, report: CloudScanReport) -> int:
         submitted = 0
         pending_rows = self.store.list_tasks(statuses=(ST_PENDING,), limit=200)
+        save_path = self.cd2_save_path(self.temp_root)
         for row in pending_rows:
             if self._should_stop():
                 break
             code = row.get("media_key") or ""
             if not code or int(row.get("submitted_tid") or 0) > 0:
                 continue
+            # Never submit the same media key twice (even across different task rows)
+            dup = self.store.find_submitted_for_media(code, self.target_root, exclude_id=int(row["id"]))
+            if dup is not None:
+                continue
             try:
                 arts = self.avdb.search_ltx_by_number(code, ltx_keywords=self.target_kw)
                 if not arts:
                     continue
                 art = arts[0]
+                tid = int(art["tid"])
+                expected_size = int(art.get("size_bytes") or 0)
                 self.avdb.submit_download(
-                    tid=art["tid"], downloader=self.downloader, save_path=self.temp_root
+                    tid=tid, downloader=self.downloader, save_path=save_path
                 )
                 submitted += 1
                 self.store.update_task(
                     int(row["id"]),
-                    submitted_tid=int(art["tid"]),
-                    detail=f"已向 AVdb 提交候选下载（tid={art['tid']}）至临时目录，等待文件落盘",
+                    submitted_tid=tid,
+                    expected_size=expected_size,
+                    detail=(
+                        f"已向 AVdb 提交候选下载（tid={tid}）至 CD2 路径 {save_path}，"
+                        "需等待文件真实落盘并核验大小后才会匹配"
+                    ),
                 )
             except Exception as exc:
                 report.errors += 1
@@ -973,10 +1546,7 @@ class CloudUpgrader:
         if new == orig:
             if s_backup and s_orig and not s_cand:
                 if self._verify_sizes(row, s_orig):
-                    self.store.update_task(
-                        tid, status=ST_COMPLETED, step="done",
-                        detail=f"重启恢复：确认新文件已就位，旧文件已备份至 {backup}",
-                    )
+                    self._finish_verify_and_complete(row)
                     return "completed"
             if s_backup and not s_orig and s_cand:
                 self.store.update_task(tid, status=ST_CONFIRMED, step="", detail="重启恢复：旧文件已备份，继续执行新版移动")
@@ -985,10 +1555,7 @@ class CloudUpgrader:
         else:
             if s_backup and not s_orig and s_new and not s_cand:
                 if self._verify_sizes(row, s_new):
-                    self.store.update_task(
-                        tid, status=ST_COMPLETED, step="done",
-                        detail=f"重启恢复：确认新文件已就位，旧文件已备份至 {backup}",
-                    )
+                    self._finish_verify_and_complete(row)
                     return "completed"
             if s_backup and not s_orig and not s_new and s_cand:
                 self.store.update_task(tid, status=ST_CONFIRMED, step="", detail="重启恢复：旧文件已备份，继续执行新版移动")
@@ -1038,11 +1605,13 @@ class CloudUpgrader:
             return False
         return True
 
-    def _finish_verify_and_complete(self, row: dict) -> None:
+    def _finish_verify_and_complete(
+        self, row: dict, subtitle_plans: Optional[List[dict]] = None
+    ) -> None:
         tid = int(row["id"])
-        orig = row["orig_path"]
-        new = row["new_path"]
-        backup = row["backup_path"]
+        orig = normalize_cloud_path(row["orig_path"])
+        new = normalize_cloud_path(row["new_path"])
+        backup = normalize_cloud_path(row["backup_path"])
         s_new = self._stat(new)
         if s_new is None or s_new.get("is_dir"):
             raise CloudUpgradeError(f"验收失败：新文件不存在或不是文件 {new}")
@@ -1053,13 +1622,279 @@ class CloudUpgrader:
             raise CloudUpgradeError(f"验收失败：备份文件不存在 {backup}")
         if new != orig and self._stat(orig) is not None:
             raise CloudUpgradeError("验收失败：旧文件位置仍有文件")
+        if subtitle_plans is None:
+            try:
+                subtitle_plans = self._preflight_subtitle_plan(row, persist=False)
+            except Exception as exc:
+                self._log(f"[CloudUpgrade] SUBTITLE_PLAN_ERR #{tid}: {exc}")
+                subtitle_plans = []
+        self.store.update_task(tid, step=STEP_SUBTITLES, detail="视频验收通过，正在处理外挂字幕")
+        sub_status, sub_detail = self._apply_subtitle_plan(row, subtitle_plans)
         self.store.update_task(
             tid,
             status=ST_COMPLETED,
             step="done",
-            detail=f"替换完成：新文件 {new}，旧文件已备份至 {backup}",
+            detail=f"替换完成：新文件 {new}，旧文件已备份至 {backup}；{sub_detail}",
             skip_reason="",
         )
+        self._log(f"[CloudUpgrade] SUBTITLES #{tid} {sub_status}: {sub_detail}")
+
+    # -- Subtitle plan validation / execution -----------------------------
+    def _parse_subtitle_plan(self, row: dict) -> List[dict]:
+        raw = row.get("subtitle_plan")
+        if raw in (None, ""):
+            return []
+        if isinstance(raw, list):
+            data = raw
+        else:
+            try:
+                data = json.loads(str(raw))
+            except Exception as exc:
+                raise CloudUpgradeError(f"字幕计划无法解析：{exc}") from exc
+        if not isinstance(data, list):
+            raise CloudUpgradeError("字幕计划格式无效")
+        return [dict(x) for x in data if isinstance(x, dict)]
+
+    def _validate_subtitle_item(self, row: dict, item: dict) -> Tuple[str, str]:
+        """Validate subtitle plan paths strictly against the task's original parent."""
+        orig_parent = PurePosixPath(normalize_cloud_path(row["orig_parent"])).as_posix()
+        old_path = normalize_cloud_path(item.get("old_path") or "")
+        new_name = str(item.get("new_path") or "")
+        old_name = PurePosixPath(old_path).name
+        if PurePosixPath(old_path).suffix.lower() not in SUBTITLE_EXT:
+            raise CloudPathPolicyError(f"字幕文件扩展名不在允许范围：{old_path}")
+        if not is_strict_descendant(old_path, self.target_root):
+            raise CloudPathPolicyError(f"原字幕路径越界：{old_path}")
+        if PurePosixPath(old_path).parent.as_posix() != orig_parent:
+            raise CloudPathPolicyError(f"原字幕必须与原视频同目录：{old_path}")
+        new_path = normalize_cloud_path(new_name) if new_name else ""
+        if item.get("action") == "rename":
+            if not new_path:
+                raise CloudPathPolicyError("字幕重命名目标为空")
+            if PurePosixPath(new_path).suffix.lower() not in SUBTITLE_EXT:
+                raise CloudPathPolicyError(f"字幕目标扩展名无效：{new_path}")
+            if not is_strict_descendant(new_path, self.target_root):
+                raise CloudPathPolicyError(f"字幕目标路径越界：{new_path}")
+            if PurePosixPath(new_path).parent.as_posix() != orig_parent:
+                raise CloudPathPolicyError(f"字幕目标必须与原视频同目录：{new_path}")
+            expected_name = build_new_subtitle_name(
+                str(row.get("orig_name") or ""),
+                PurePosixPath(str(row.get("new_path") or "")).name,
+                old_name,
+            )
+            if not expected_name or PurePosixPath(new_path).name != expected_name:
+                raise CloudPathPolicyError(
+                    f"字幕目标不符合同名映射：{PurePosixPath(new_path).name}（期望 {expected_name}）"
+                )
+        return old_path, new_path
+
+    def _preflight_subtitle_plan(self, row: dict, persist: bool = False) -> List[dict]:
+        """Resolve planned subtitle renames safely before any video move."""
+        plans = self._parse_subtitle_plan(row)
+        if not plans:
+            if persist:
+                self.store.update_task(
+                    int(row["id"]), subtitle_status="none",
+                    subtitle_detail="无明确关联的外挂字幕",
+                )
+            else:
+                row["subtitle_status"] = "none"
+                row["subtitle_detail"] = "无明确关联的外挂字幕"
+            return []
+        effective: List[dict] = []
+        changed = False
+        for item in plans:
+            old_path, new_path = self._validate_subtitle_item(row, item)
+            action = str(item.get("action") or "keep")
+            reason = str(item.get("reason") or "")
+            entry = dict(item)
+            entry["old_path"] = old_path
+            if new_path:
+                entry["new_path"] = new_path
+            if action == "rename":
+                s_old = self._stat(old_path)
+                s_new = self._stat(new_path) if new_path else None
+                if s_old is not None and not s_old.get("is_dir"):
+                    if s_new is not None:
+                        entry["action"] = "keep"
+                        entry["reason"] = (
+                            f"目标字幕文件名已存在（禁止覆盖）：{PurePosixPath(new_path).name}"
+                        )
+                        changed = True
+                elif s_new is not None and not s_new.get("is_dir"):
+                    # Already renamed before a crash: keep rename action for idempotent reconciliation.
+                    pass
+                else:
+                    entry["action"] = "keep"
+                    entry["reason"] = "原外挂字幕已不存在，保留其余文件"
+                    changed = True
+            effective.append(entry)
+        status, detail = summarize_subtitle_plan(effective)
+        if persist and changed:
+            self.store.update_task(
+                int(row["id"]),
+                subtitle_plan=json.dumps(effective, ensure_ascii=False),
+                subtitle_status=status,
+                subtitle_detail=detail,
+            )
+        elif changed:
+            row["subtitle_plan"] = json.dumps(effective, ensure_ascii=False)
+        return effective
+
+    def _apply_subtitle_plan(self, row: dict, plans: List[dict]) -> Tuple[str, str]:
+        """Rename clearly-associated subtitles after video swap; revert partial moves on error."""
+        tid = int(row["id"])
+        if not plans:
+            self.store.update_task(
+                tid, subtitle_plan="[]", subtitle_status="none",
+                subtitle_detail="无明确关联的外挂字幕",
+            )
+            return "none", "无明确关联的外挂字幕"
+        results: List[dict] = []
+        moved: List[Tuple[str, str]] = []
+        kept_notes: List[str] = []
+        renamed = 0
+        had_error = False
+        for item in plans:
+            entry = dict(item)
+            action = str(entry.get("action") or "keep")
+            old_path = entry.get("old_path") or ""
+            new_path = entry.get("new_path") or ""
+            if action != "rename":
+                kept_notes.append(str(entry.get("reason") or "保留原字幕"))
+                entry["result"] = "kept"
+                results.append(entry)
+                continue
+            try:
+                old_path, new_path = self._validate_subtitle_item(row, entry)
+            except Exception as exc:
+                had_error = True
+                entry["result"] = "kept"
+                entry["reason"] = f"字幕路径校验失败，保留原字幕：{exc}"
+                kept_notes.append(entry["reason"])
+                results.append(entry)
+                continue
+            try:
+                s_old = self._stat(old_path) if old_path else None
+                s_new = self._stat(new_path) if new_path else None
+                if s_old is not None and not s_old.get("is_dir") and s_new is None:
+                    self._move_no_overwrite(old_path, new_path)
+                    moved.append((old_path, new_path))
+                    renamed += 1
+                    entry["result"] = "renamed"
+                elif s_old is None and s_new is not None and not s_new.get("is_dir"):
+                    # Idempotent recovery: already renamed before crash
+                    renamed += 1
+                    entry["result"] = "renamed"
+                elif s_old is None and s_new is None:
+                    entry["result"] = "kept"
+                    entry["reason"] = "原字幕与目标字幕均不存在"
+                    kept_notes.append(entry["reason"])
+                else:
+                    entry["result"] = "kept"
+                    entry["reason"] = "目标字幕已存在，禁止覆盖，保留现状"
+                    kept_notes.append(entry["reason"])
+            except Exception as exc:
+                had_error = True
+                entry["result"] = "kept"
+                entry["reason"] = f"字幕重命名失败，已保留原字幕：{exc}"
+                kept_notes.append(entry["reason"])
+                # Revert any subtitles already renamed in this batch (including a
+                # move that succeeded before post-move verification failed).
+                if new_path and (old_path, new_path) not in moved:
+                    moved.append((old_path, new_path))
+                for old_m, new_m in reversed(moved):
+                    try:
+                        if self._stat(new_m) is not None and self._stat(old_m) is None:
+                            self._move_no_overwrite(new_m, old_m)
+                    except Exception as revert_exc:
+                        entry["reason"] += f"；字幕还原失败 {old_m}：{revert_exc}"
+                        had_error = True
+                renamed = 0
+                results.append(entry)
+                break
+            results.append(entry)
+            if had_error:
+                break
+
+        items = results
+        if renamed and not kept_notes and not had_error:
+            status = "renamed"
+            detail = f"已重命名外挂字幕 {renamed} 个"
+        elif renamed:
+            status = "partial"
+            detail = (
+                f"已重命名外挂字幕 {renamed} 个；保留原字幕 {len(kept_notes)} 个"
+                + (f"（{kept_notes[0]}）" if kept_notes else "")
+            )
+        elif had_error:
+            status = "failed"
+            detail = "字幕重命名失败，已保留原字幕：" + "；".join(kept_notes[:3])
+        else:
+            status = "kept"
+            detail = "外挂字幕保留原名：" + ("；".join(kept_notes[:3]) or "无需要重命名的字幕")
+        self.store.update_task(
+            tid,
+            subtitle_plan=json.dumps(items, ensure_ascii=False),
+            subtitle_status=status,
+            subtitle_detail=detail,
+        )
+        return status, detail
+
+    def _restore_subtitles(self, row: dict) -> str:
+        """Best-effort restore renamed subtitles back to old names when restoring backup."""
+        try:
+            plans = self._parse_subtitle_plan(row)
+        except Exception as exc:
+            return f"字幕还原跳过：{exc}"
+        if not plans:
+            return "无字幕需要还原"
+        restored = 0
+        notes: List[str] = []
+        updated: List[dict] = []
+        for item in plans:
+            entry = dict(item)
+            action = str(entry.get("action") or "")
+            result = str(entry.get("result") or "")
+            if action != "rename" and result != "renamed":
+                updated.append(entry)
+                continue
+            try:
+                old_path, new_path = self._validate_subtitle_item(row, entry)
+            except Exception as exc:
+                notes.append(f"字幕路径校验失败：{exc}")
+                updated.append(entry)
+                continue
+            if not new_path or old_path == new_path:
+                updated.append(entry)
+                continue
+            try:
+                s_old = self._stat(old_path)
+                s_new = self._stat(new_path)
+                if s_new is not None and s_old is None:
+                    self._move_no_overwrite(new_path, old_path)
+                    restored += 1
+                    entry["result"] = "restored"
+                elif s_old is not None:
+                    entry["result"] = "restored"
+                else:
+                    notes.append(f"字幕目标不存在，无法还原：{new_path}")
+            except Exception as exc:
+                notes.append(f"字幕还原失败：{exc}")
+            updated.append(entry)
+        detail = f"已还原字幕 {restored} 个" if restored else "字幕还原：无需移动"
+        if notes:
+            detail += "；" + "；".join(notes[:3])
+        try:
+            self.store.update_task(
+                int(row["id"]),
+                subtitle_plan=json.dumps(updated, ensure_ascii=False),
+                subtitle_status="restored" if restored or not notes else "restore_partial",
+                subtitle_detail=detail,
+            )
+        except Exception:
+            pass
+        return detail
 
     def execute(self, task_ids: Optional[Iterable[int]] = None, force: bool = False) -> dict:
         summary = {"executed": 0, "completed": 0, "failed": 0, "rolled_back": 0, "would_execute": 0, "paused": False, "breaker_tripped": False}
@@ -1143,29 +1978,44 @@ class CloudUpgrader:
             self.store.update_task(tid, status=ST_NEEDS_REVIEW, skip_reason="目标目录已存在同名文件", detail=f"禁止覆盖：{new}")
             return "failed"
 
+        # Preflight subtitle plan (read-only until execution; detects conflicts/missing files early)
+        sub_plans = self._preflight_subtitle_plan(row, persist=False)
+        sub_plan_json = json.dumps(sub_plans, ensure_ascii=False)
+        sub_rename_n = sum(1 for p in sub_plans if p.get("action") == "rename")
+        sub_keep_n = len(sub_plans) - sub_rename_n
+
         if self.dry_run:
+            sub_part = (
+                f"；④ 字幕：拟重命名 {sub_rename_n} 个，保留 {sub_keep_n} 个"
+                if sub_plans else "；④ 无外挂字幕需处理"
+            )
             plan = (
                 f"演练模式（未执行）：① MOVE {orig} → {backup}；② MOVE {cand} → {new}；"
-                "③ 核验新文件存在且大小一致，旧文件留备份"
+                f"③ 核验新文件存在且大小一致，旧文件留备份{sub_part}"
             )
-            self.store.update_task(tid, detail=plan, step="planned")
+            self.store.update_task(
+                tid, detail=plan, step="planned", subtitle_plan=sub_plan_json
+            )
             self._log(f"[CloudUpgrade] DRY_PLAN #{tid} {plan}")
             return "dry"
 
         # Step 1: move old file to backup
         self.store.update_task(
             tid, status=ST_EXECUTING, step=STEP_MOVE_OLD, attempts=int(row.get("attempts") or 0) + 1,
-            backup_path=backup, new_path=new,
+            backup_path=backup, new_path=new, subtitle_plan=sub_plan_json,
             detail=f"开始替换：正在将旧文件移入备份 {backup}",
         )
         try:
-            self._move_no_overwrite(orig, backup)
+            self._move_no_overwrite(orig, backup, prechecked=True)
             self.store.update_task(tid, step=STEP_MOVE_NEW, detail="旧文件已移入备份，正在移入新文件")
             if self._stat(new) is not None:
                 raise CloudUpgradeError(f"目标位置已存在文件：{new}")
-            self._move_no_overwrite(cand, new)
+            self._move_no_overwrite(cand, new, prechecked=True)
             self.store.update_task(tid, step=STEP_VERIFY, detail="新文件已移入，正在验收")
-            self._finish_verify_and_complete({**row, "new_path": new, "backup_path": backup})
+            self._finish_verify_and_complete(
+                {**row, "new_path": new, "backup_path": backup},
+                subtitle_plans=sub_plans,
+            )
             self._log(f"[CloudUpgrade] COMPLETED #{tid} {orig} -> {new} (backup={backup})")
             return "completed"
         except Exception as exc:
@@ -1272,10 +2122,11 @@ class CloudUpgrader:
             if self._stat(orig) is not None:
                 return {"ok": False, "detail": f"原位置仍存在文件，无法恢复旧文件：{orig}"}
             self._move_no_overwrite(backup, orig)
+            sub_detail = self._restore_subtitles(row)
             self.store.update_task(
                 tid, status=ST_RESTORED, step="",
-                detail=f"已从备份恢复旧文件至原位置 {orig}（新版已退回临时目录）",
+                detail=f"已从备份恢复旧文件至原位置 {orig}（新版已退回临时目录）；{sub_detail}",
             )
-            return {"ok": True, "detail": f"已恢复：{backup} → {orig}"}
+            return {"ok": True, "detail": f"已恢复：{backup} → {orig}；{sub_detail}"}
         except Exception as exc:
             return {"ok": False, "detail": f"恢复失败：{exc}"}

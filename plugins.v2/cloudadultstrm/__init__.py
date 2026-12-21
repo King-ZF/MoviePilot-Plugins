@@ -8,6 +8,7 @@ Combines:
 """
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
@@ -86,7 +87,7 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端清洗转移、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
     plugin_icon = "https://raw.githubusercontent.com/ZACKLZ/MoviePilot-Plugins/main/icons/CloudAdultStrm.png?v=2"
-    plugin_version = "2.2.0"
+    plugin_version = "2.3.0"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -172,6 +173,10 @@ class CloudAdultStrm(_PluginBase):
     _cu_require_manual_confirm: bool = True
     _cu_submit_candidates: bool = False
     _cu_dashboard_status: str = ""
+    _cu_exclude_dirs: str = ""
+    _cu_dav_root_prefix: str = "/115open"
+    _cu_cd2_root_prefix: str = "/115open"
+    _cu_rename_subtitles: bool = True
 
     # Helpers
     _index: Optional[InodeIndex] = None
@@ -270,6 +275,16 @@ class CloudAdultStrm(_PluginBase):
         self._cu_require_manual_confirm = bool(config.get("cu_require_manual_confirm", True))
         self._cu_submit_candidates = bool(config.get("cu_submit_candidates", False))
         self._cu_dashboard_status = (config.get("cu_dashboard_status") or "").strip()
+        self._cu_exclude_dirs = config.get("cu_exclude_dirs") or ""
+        if "cu_dav_root_prefix" in config:
+            self._cu_dav_root_prefix = (config.get("cu_dav_root_prefix") or "").strip()
+        else:
+            self._cu_dav_root_prefix = "/115open"
+        if "cu_cd2_root_prefix" in config:
+            self._cu_cd2_root_prefix = (config.get("cu_cd2_root_prefix") or "").strip()
+        else:
+            self._cu_cd2_root_prefix = "/115open"
+        self._cu_rename_subtitles = bool(config.get("cu_rename_subtitles", True))
 
         # Initialize SQLite stores
         data_dir = Path(self.get_data_path())
@@ -1328,6 +1343,7 @@ class CloudAdultStrm(_PluginBase):
         keep_toks = [x.strip() for x in self._extra_keep_tokens.replace("，", ",").split(",") if x.strip()]
         junk_kws = [x.strip() for x in self._extra_junk_keywords.replace("，", ",").split(",") if x.strip()]
         avdb = self._build_avdb() if self._cu_submit_candidates else None
+        stop_event = self._cu_stop_event
         return CloudUpgrader(
             dav=self._build_dav(retries=self._cu_max_retries + 1),
             store=self._cu_store,
@@ -1352,8 +1368,12 @@ class CloudAdultStrm(_PluginBase):
             avdb=avdb,
             downloader=self._avdb_downloader,
             submit_candidates=self._cu_submit_candidates,
+            exclude_dirs=[self._cu_exclude_dirs] if self._cu_exclude_dirs else [],
+            dav_root_prefix=self._cu_dav_root_prefix,
+            cd2_root_prefix=self._cu_cd2_root_prefix,
+            rename_subtitles=self._cu_rename_subtitles,
             logger_fn=lambda msg: logger.info(f"[CloudAdultStrm] {msg}"),
-            should_stop_fn=lambda: bool(self._cu_stop_event and self._cu_stop_event.is_set()),
+            should_stop_fn=lambda: bool(stop_event and stop_event.is_set()),
         )
 
     @classmethod
@@ -1429,6 +1449,7 @@ class CloudAdultStrm(_PluginBase):
             res = up.test_connection()
         except Exception as exc:
             res = {"ok": False, "detail": str(exc)}
+        self.save_data("last_cu_test_result", res)
         self._send_notify(*self._format_cu_notify("test", res))
         return res
 
@@ -1482,6 +1503,7 @@ class CloudAdultStrm(_PluginBase):
                     )
                     count += 1
             data = {"confirmed": count}
+            self.save_data("last_cu_confirm_summary", data)
             if count:
                 self._send_notify(*self._format_cu_notify("confirm", data))
             return data
@@ -1534,6 +1556,7 @@ class CloudAdultStrm(_PluginBase):
             return None
         try:
             out = up.recover_interrupted(force=True)
+            self.save_data("last_cu_recover_summary", out)
             logger.info(f"[CloudAdultStrm] 云端洗版恢复检查: {out}")
             self._send_notify(*self._format_cu_notify("recover", out))
             return out
@@ -1567,10 +1590,12 @@ class CloudAdultStrm(_PluginBase):
             return {"ok": False, "detail": "云端洗版任务正在运行"}
         try:
             res = up.restore_backup(int(raw))
+            self.save_data("last_cu_restore_result", {"task_id": int(raw), **res})
             self._send_notify(*self._format_cu_notify("restore", res))
             return res
         except Exception as exc:
             res = {"ok": False, "detail": f"恢复异常：{exc}"}
+            self.save_data("last_cu_restore_result", {"task_id": int(raw), **res})
             self._send_notify(*self._format_cu_notify("restore", res))
             return res
         finally:
@@ -2157,6 +2182,27 @@ class CloudAdultStrm(_PluginBase):
                                         "component": "VRow",
                                         "props": {"class": "mt-1"},
                                         "content": [
+                                            {
+                                                "component": "VCol",
+                                                "props": {"cols": 12},
+                                                "content": [
+                                                    {
+                                                        "component": "VAlert",
+                                                        "props": {
+                                                            "type": "info",
+                                                            "variant": "tonal",
+                                                            "density": "compact",
+                                                            "text": "路径格式说明：目标 / 临时 / 备份目录均填写 CD2 WebDAV 相对路径。若 CD2 WebDAV 根已映射到 /115open，目录请填 /云下载/电视剧/分类目录（不要再加 /115open 或 /dav）；若填了完整 /115open/... 插件会自动去除重复前缀。提交 AVdb 下载时，插件会按「CD2 原生路径前缀」把 WebDAV 相对路径转换为 CD2 原生保存路径（如 /云下载/云端洗版临时目录 → /115open/云下载/云端洗版临时目录），不会重复拼接 /115open 或 /dav。若你的 CD2 WebDAV 根就是网盘根目录 /，请把两个前缀都留空。",
+                                                        },
+                                                    }
+                                                ],
+                                            }
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "props": {"class": "mt-1"},
+                                        "content": [
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "cu_enabled", "label": "启用独立云端洗版（默认关闭）"}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "cu_dry_run", "label": "演练模式（只读扫描与计划，不真搬）"}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "run_cu_test_now", "label": "测试 WebDAV 连接"}}]},
@@ -2167,16 +2213,49 @@ class CloudAdultStrm(_PluginBase):
                                         "component": "VRow",
                                         "props": {"class": "mt-1"},
                                         "content": [
-                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "cu_target_root", "label": "115 网盘目标媒体目录", "placeholder": "/115open/云下载/电视剧/日本-1080", "hint": "要洗版的真实视频所在目录（禁止网盘根目录；支持中文/空格路径）", "persistent-hint": True}}]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "cu_temp_root", "label": "云端临时接收目录", "placeholder": "/115open/云下载/云端洗版临时目录", "hint": "新版本候选文件先落在这里，不得与目标目录互相包含", "persistent-hint": True}}]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "cu_backup_root", "label": "旧文件备份 / 隔离目录", "placeholder": "/115open/云下载/云端洗版备份", "hint": "旧文件按原相对父目录备份到此处，不直接删除；不得与目标目录互相包含", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "cu_target_root", "label": "115 网盘目标媒体目录（WebDAV 相对路径）", "placeholder": "/云下载/电视剧/示例目录", "hint": "要洗版的真实视频所在目录（禁止网盘根目录；支持中文/空格/URL 编码路径；不要重复加 /115open 或 /dav）", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "cu_temp_root", "label": "云端临时接收目录（WebDAV 相对路径）", "placeholder": "/云下载/云端洗版临时目录", "hint": "新版本候选文件先落在这里，不得与目标目录互相包含；AVdb 保存路径会自动转换", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "cu_backup_root", "label": "旧文件备份 / 隔离目录（WebDAV 相对路径）", "placeholder": "/云下载/云端洗版备份", "hint": "旧文件按原相对父目录备份到此处，不直接删除；不得与目标目录互相包含", "persistent-hint": True}}]},
                                         ],
                                     },
                                     {
                                         "component": "VRow",
                                         "props": {"class": "mt-1"},
                                         "content": [
-                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "cu_recursive", "label": "递归扫描子目录（保留原目录结构）"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "cu_dav_root_prefix", "label": "CD2 WebDAV 根路径前缀（默认 /115open）", "placeholder": "/115open", "hint": "WebDAV 根映射到的网盘目录前缀；填 /115open/... 或 /云下载/... 都会自动归一为 WebDAV 相对路径，避免重复 /115open；WebDAV 根为 / 时留空", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "cu_cd2_root_prefix", "label": "CD2 原生路径前缀（AVdb save_path 用）", "placeholder": "/115open", "hint": "把 WebDAV 相对路径转换为 CD2 原生保存路径时补上的前缀；默认 /115open，不会重复拼接", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "cu_rename_subtitles", "label": "替换后安全重命名明确关联的外挂字幕"}}]},
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "props": {"class": "mt-1"},
+                                        "content": [
+                                            {
+                                                "component": "VCol",
+                                                "props": {"cols": 12},
+                                                "content": [
+                                                    {
+                                                        "component": "VTextarea",
+                                                        "props": {
+                                                            "model": "cu_exclude_dirs",
+                                                            "label": "独立排除扫描目录（每行或逗号一条，可留空）",
+                                                            "placeholder": "日本-1080/日本-LTX",
+                                                            "hint": "跳过整个目录及其全部后代（不扫描、不处理）：支持绝对 WebDAV 路径、相对目标目录路径，或「目标目录名/子目录」写法；支持中文、空格、特殊字符和 URL 编码路径。内置默认已排除 trailers / backdrops / extrafanart / 花絮 / 预告片等资源目录、临时目录与备份目录。",
+                                                            "rows": 2,
+                                                            "auto-grow": True,
+                                                            "persistent-hint": True,
+                                                        },
+                                                    }
+                                                ],
+                                            }
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "props": {"class": "mt-1"},
+                                        "content": [
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "cu_recursive", "label": "多层级递归扫描（保留原目录结构）"}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "cu_upgrade_censored", "label": "允许替换未破解旧版"}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "cu_upgrade_old_crack", "label": "允许替换老破解旧版"}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "cu_require_manual_confirm", "label": "需人工确认后才执行替换"}}]},
@@ -2186,8 +2265,8 @@ class CloudAdultStrm(_PluginBase):
                                         "component": "VRow",
                                         "props": {"class": "mt-1"},
                                         "content": [
-                                            {"component": "VCol", "props": {"cols": 12, "md": 2}, "content": [{"component": "VSelect", "props": {"model": "cu_region", "label": "标识符解析区域", "items": ["JP", "CN", "EN", "GENERIC"], "density": "compact"}}]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "cu_target_keywords", "label": "目标版本匹配关键词（逗号分隔）", "placeholder": "LTX,LTX破解", "hint": "文件名命中这些词视为已达标或候选新版本", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 2}, "content": [{"component": "VSelect", "props": {"model": "cu_region", "label": "番号解析区域（仅解析规则，不是网盘分区）", "items": ["JP", "CN", "EN", "GENERIC"], "density": "compact"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "cu_target_keywords", "label": "目标版本匹配关键词（逗号分隔）", "placeholder": "LTX,LTX破解", "hint": "文件名命中这些词视为已达标或候选新版本；新版统一命名为 番号-LTX.ext 或 番号-LTX-C.ext", "persistent-hint": True}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "cu_old_crack_keywords", "label": "老破解识别关键词（逗号分隔）", "placeholder": "-U,-UC,-URC,-UCR,破解,无码,无码破解,UNCENSORED,LEAK", "hint": "以 - 开头的词按独立分隔符匹配，避免误伤", "persistent-hint": True}}]},
                                             {"component": "VCol", "props": {"cols": 12, "md": 2}, "content": [{"component": "VSwitch", "props": {"model": "cu_submit_candidates", "label": "缺失候选时通过 AVdb 自动提交下载"}}]},
                                         ],
@@ -2246,7 +2325,7 @@ class CloudAdultStrm(_PluginBase):
                                                             "type": "warning",
                                                             "variant": "tonal",
                                                             "density": "compact",
-                                                            "text": "安全限制：当前版本只支持旧文件移入备份目录（不提供永久删除）；同标识符多文件、多分段视频、候选不唯一、无法解析标识符、疑似广告文件一律跳过并记录原因；所有一次性开关仅在保存设置时触发一次并立即复位，不会因为重复保存而重放历史任务。",
+                                                            "text": "安全限制：当前版本只支持旧文件移入备份目录（不提供永久删除）；同标识符多文件、多分段视频、候选不唯一、无法解析标识符、文件名与父目录标识冲突、疑似广告文件一律跳过或进入人工确认并记录原因；新版统一命名 番号-LTX.ext / 番号-LTX-C.ext（仅新版自身已确认中文字幕才加 -C，绝不继承旧文件 -C）；外挂字幕仅处理同名明确关联项，禁止覆盖，无法确认时保留原名；NFO、封面、海报等元数据完全不动；所有一次性开关仅在保存设置时触发一次并立即复位，不会因为重复保存而重放历史任务。",
                                                         },
                                                     }
                                                 ],
@@ -2332,6 +2411,10 @@ class CloudAdultStrm(_PluginBase):
             "cu_require_manual_confirm": True,
             "cu_submit_candidates": False,
             "cu_dashboard_status": "",
+            "cu_exclude_dirs": "",
+            "cu_dav_root_prefix": "/115open",
+            "cu_cd2_root_prefix": "/115open",
+            "cu_rename_subtitles": True,
             "cu_restore_task_id": "",
             "run_organize_now": False,
             "run_rebuild_index_now": False,
@@ -3057,22 +3140,32 @@ class CloudAdultStrm(_PluginBase):
             return None
         counts = self._cu_store.counts_by_status()
         last_scan_at = self._cu_store.get_meta("last_scan_at", "")
-        if not counts and not last_scan_at:
+        if not (self._cu_enabled or counts or last_scan_at):
             return None
+        try:
+            scan_summary = json.loads(self._cu_store.get_meta("last_scan_summary", "{}") or "{}")
+            if not isinstance(scan_summary, dict):
+                scan_summary = {}
+        except Exception:
+            scan_summary = {}
         paused = self._cu_store.is_paused()
         filter_status = (self._cu_dashboard_status or "").strip().upper()
         task_rows = self._cu_store.list_tasks(
             statuses=[filter_status] if filter_status else None, limit=200
         )
+        scanned_videos = int(scan_summary.get("video_files") or 0)
+        excluded_dirs = int(scan_summary.get("excluded_dirs") or 0)
+        duplicate_codes = int(scan_summary.get("duplicate_codes") or 0)
+        candidates_found = int(scan_summary.get("candidates_found") or 0)
+        submitted_downloads = int(scan_summary.get("submitted_downloads") or 0)
+        subtitles_planned = int(scan_summary.get("subtitles_planned") or 0)
         stat_defs = [
-            ("扫描文件总数", counts.get(ST_UP_TO_DATE, 0) + counts.get(ST_PENDING, 0)
-             + counts.get(ST_READY, 0) + counts.get(ST_CONFIRMED, 0)
-             + counts.get(ST_NEEDS_REVIEW, 0) + counts.get(ST_SKIP, 0)
-             + counts.get(ST_EXECUTING, 0) + counts.get(ST_COMPLETED, 0)
-             + counts.get(ST_FAILED, 0) + counts.get(ST_ROLLED_BACK, 0)
-             + counts.get(ST_ROLLBACK_FAILED, 0) + counts.get(ST_RESTORED, 0), "default"),
+            ("扫描视频", scanned_videos, "default"),
+            ("排除目录", excluded_dirs, "default"),
             ("已达标", counts.get(ST_UP_TO_DATE, 0), "success"),
             ("待处理", counts.get(ST_PENDING, 0), "info"),
+            ("重复标识", duplicate_codes, "warning"),
+            ("候选文件", candidates_found, "info"),
             ("待确认", counts.get(ST_READY, 0) + counts.get(ST_CONFIRMED, 0), "warning"),
             ("待人工确认", counts.get(ST_NEEDS_REVIEW, 0), "warning"),
             ("处理中", counts.get(ST_EXECUTING, 0), "warning"),
@@ -3080,6 +3173,8 @@ class CloudAdultStrm(_PluginBase):
             ("跳过", counts.get(ST_SKIP, 0), "default"),
             ("失败", counts.get(ST_FAILED, 0) + counts.get(ST_ROLLBACK_FAILED, 0), "error"),
             ("已回滚", counts.get(ST_ROLLED_BACK, 0), "info"),
+            ("已恢复", counts.get(ST_RESTORED, 0), "primary"),
+            ("字幕拟重命名", subtitles_planned, "default"),
         ]
         chip_row = {
             "component": "VRow",
@@ -3105,27 +3200,76 @@ class CloudAdultStrm(_PluginBase):
                 props["title"] = tooltip
             return {"component": "td", "text": str(text or "-"), "props": props}
 
+        def _candidate_text(rec: dict) -> str:
+            st = str(rec.get("status") or "")
+            cand_path = str(rec.get("candidate_path") or "")
+            tid = int(rec.get("submitted_tid") or 0)
+            csize = int(rec.get("candidate_size") or 0)
+            if cand_path and st not in (ST_PENDING, ST_SKIP, ST_UP_TO_DATE):
+                size_note = f"（{csize} 字节）" if csize > 0 else ""
+                return f"已匹配 {PurePosixPath(cand_path).name}{size_note}"
+            if tid > 0:
+                return f"已提交 AVdb tid={tid}，等待落盘核验"
+            if st == ST_PENDING:
+                return "未找到候选，等待下载/落盘"
+            if cand_path:
+                return f"候选 {PurePosixPath(cand_path).name}"
+            return "-"
+
+        def _subtitle_text(rec: dict) -> str:
+            st = str(rec.get("subtitle_status") or "")
+            detail = str(rec.get("subtitle_detail") or "")
+            labels = {
+                "none": "无可关联字幕",
+                "planned": "计划重命名",
+                "renamed": "已重命名",
+                "kept": "保留原名",
+                "partial": "部分重命名",
+                "failed": "重命名失败",
+                "restored": "已随恢复还原",
+                "restore_partial": "还原部分完成",
+            }
+            if not st and not detail:
+                return "-"
+            return f"{labels.get(st, st)}{('：' + detail) if detail else ''}"
+
+        def _rollback_text(rec: dict) -> str:
+            st = str(rec.get("status") or "")
+            if st == ST_ROLLED_BACK:
+                return "已回滚（旧版已恢复原位）"
+            if st == ST_ROLLBACK_FAILED:
+                return "回滚失败（需人工核验备份）"
+            if st == ST_RESTORED:
+                return "已恢复备份旧版"
+            if st == ST_COMPLETED:
+                return "已完成（可按任务 ID 恢复备份）"
+            return "-"
+
         rows = []
         for rec in task_rows:
             st = str(rec.get("status") or "")
             st_label, st_color = self._CU_STATUS_STYLE.get(st, (st, "default"))
+            orig_name = str(rec.get("orig_name") or "-")
             orig_path = str(rec.get("orig_path") or "")
-            cand_path = str(rec.get("candidate_path") or "")
+            new_path = str(rec.get("new_path") or "")
             backup_path = str(rec.get("backup_path") or "")
             reason = str(rec.get("skip_reason") or "")
             detail = str(rec.get("detail") or "")
+            stiming = "·演练" if "演练" in detail else ""
             rows.append(
                 {
                     "component": "tr",
                     "content": [
                         {"component": "td", "text": f"#{rec.get('id')}"},
                         _cell(rec.get("media_key") or "-"),
-                        _cell(rec.get("orig_name") or "-", orig_path),
-                        _cell(orig_path, orig_path),
-                        _cell(cand_path or "-", cand_path),
-                        self._status_chip_td(f"{st_label}" + ("·演练" if "演练" in detail else ""), st_color),
+                        _cell(f"{orig_name} · {orig_path}" if orig_path else orig_name, orig_path),
+                        _cell(new_path or "-", new_path),
                         _cell(backup_path or "-", backup_path),
+                        self._status_chip_td(f"{st_label}{stiming}", st_color),
+                        _cell(_candidate_text(rec)),
+                        _cell(_subtitle_text(rec), str(rec.get("subtitle_detail") or "")),
                         _cell(reason or detail or "-", f"{reason}\n{detail}".strip()),
+                        _cell(_rollback_text(rec)),
                         _cell(self._short_time(rec.get("created_at"))),
                         _cell(self._short_time(rec.get("updated_at"))),
                     ],
@@ -3138,7 +3282,7 @@ class CloudAdultStrm(_PluginBase):
                     "content": [
                         {
                             "component": "td",
-                            "props": {"colspan": 10, "class": "text-caption text-medium-emphasis"},
+                            "props": {"colspan": 12, "class": "text-caption text-medium-emphasis"},
                             "text": "当前筛选条件下暂无任务记录",
                         }
                     ],
@@ -3146,7 +3290,9 @@ class CloudAdultStrm(_PluginBase):
             )
 
         alert_text = (
-            f"115 网盘直接洗版 · 纯云端独立任务看板 ｜ 最近扫描：{last_scan_at or '-'}"
+            f"115 网盘直接洗版 · 纯云端独立任务看板 ｜ 最近扫描：{last_scan_at or '尚未扫描'}"
+            f" ｜ 扫描视频：{scanned_videos} ｜ 排除目录：{excluded_dirs} ｜ 重复标识：{duplicate_codes}"
+            f" ｜ 候选文件：{candidates_found}（已提交 AVdb {submitted_downloads}）"
             f" ｜ 任务总数：{self._cu_store.count_scanned_total()} ｜ 运行状态：{'已暂停' if paused else '正常'}"
             f" ｜ 当前筛选：{filter_status or '全部'}（可在配置页「看板任务状态筛选」切换）"
         )
@@ -3162,12 +3308,14 @@ class CloudAdultStrm(_PluginBase):
                             "content": [
                                 {"component": "th", "text": "ID"},
                                 {"component": "th", "text": "媒体标识符"},
-                                {"component": "th", "text": "原文件名称"},
-                                {"component": "th", "text": "原文件位置"},
-                                {"component": "th", "text": "新文件信息"},
-                                {"component": "th", "text": "当前状态"},
-                                {"component": "th", "text": "备份位置"},
+                                {"component": "th", "text": "原文件（名称 · 路径）"},
+                                {"component": "th", "text": "最终文件（新路径）"},
+                                {"component": "th", "text": "备份路径"},
+                                {"component": "th", "text": "状态"},
+                                {"component": "th", "text": "候选下载状态"},
+                                {"component": "th", "text": "字幕保留/重命名结果"},
                                 {"component": "th", "text": "跳过/失败原因与说明"},
+                                {"component": "th", "text": "回滚/恢复状态"},
                                 {"component": "th", "text": "创建时间"},
                                 {"component": "th", "text": "最后更新"},
                             ],

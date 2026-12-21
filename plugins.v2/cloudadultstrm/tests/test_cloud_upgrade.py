@@ -1,7 +1,9 @@
 """Unit + mock-integration tests for the independent 115 cloud upgrade module."""
 from __future__ import annotations
 
+import json
 import shutil
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -132,6 +134,36 @@ class StoreTests(unittest.TestCase):
         self.assertFalse(self.store.is_paused())
         self.assertEqual(self.store.get_meta("schema_version"), str(cu.SCHEMA_VERSION))
         self.assertEqual(self.store.counts_by_status(), {})
+
+    def test_schema_v1_database_migrates_to_v2(self):
+        db = Path(self.tmp) / "v1.db"
+        con = sqlite3.connect(str(db))
+        con.execute(
+            """CREATE TABLE cu_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, media_key TEXT NOT NULL DEFAULT '',
+                target_root TEXT NOT NULL, orig_path TEXT NOT NULL,
+                orig_parent TEXT NOT NULL DEFAULT '', orig_name TEXT NOT NULL DEFAULT '',
+                orig_size INTEGER NOT NULL DEFAULT 0, orig_mtime REAL NOT NULL DEFAULT 0,
+                orig_etag TEXT NOT NULL DEFAULT '', orig_version TEXT NOT NULL DEFAULT '',
+                candidate_path TEXT NOT NULL DEFAULT '', candidate_size INTEGER NOT NULL DEFAULT 0,
+                candidate_name TEXT NOT NULL DEFAULT '', backup_path TEXT NOT NULL DEFAULT '',
+                new_path TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
+                step TEXT NOT NULL DEFAULT '', skip_reason TEXT NOT NULL DEFAULT '',
+                detail TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0,
+                submitted_tid INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL,
+                updated_at REAL NOT NULL, UNIQUE(target_root, orig_path))"""
+        )
+        con.execute("CREATE TABLE cu_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '')")
+        con.execute("INSERT INTO cu_meta(key,value) VALUES('schema_version','1')")
+        con.commit()
+        con.close()
+        migrated = cu.CloudUpgradeStore(db)
+        self.assertEqual(migrated.get_meta("schema_version"), "2")
+        con = sqlite3.connect(str(db))
+        cols = {r[1] for r in con.execute("PRAGMA table_info(cu_tasks)")}
+        con.close()
+        for col in ("expected_size", "subtitle_plan", "subtitle_status", "subtitle_detail"):
+            self.assertIn(col, cols)
 
 
 class CloudUpgraderCase(unittest.TestCase):
@@ -334,6 +366,13 @@ class ScanTests(CloudUpgraderCase):
         up.scan()
         self.assertEqual(len(avdb.submitted), 1)
 
+    def test_auth_error_pauses_task(self):
+        self.dav.add_file(TARGET + "/ABC-601.mp4", 500 * MB)
+        self.dav.propfind_fail = lambda p: True
+        rep = self.make().scan()
+        self.assertGreaterEqual(rep.errors, 1)
+        self.assertTrue(self.store.is_paused())
+
 
 class ExecuteTests(CloudUpgraderCase):
     def _ready(self, **kw):
@@ -373,6 +412,22 @@ class ExecuteTests(CloudUpgraderCase):
         row = self.store.list_tasks()[0]
         self.assertEqual(row["status"], "CONFIRMED")
         self.assertIn("演练模式", row["detail"])
+
+    def test_dry_run_with_subtitle_has_plan_but_no_moves(self):
+        base = TARGET + "/演员F/"
+        self.dav.add_file(base + "SSNI-385-C.mp4", 500 * MB)
+        self.dav.add_file(base + "SSNI-385-C.srt", 1000)
+        self.dav.add_file(TEMP + "/SSNI-385-LTX-C.mp4", 600 * MB)
+        up = self.make(dry_run=True)
+        up.scan()
+        before = dict(self.dav.fs)
+        summary = up.execute()
+        self.assertEqual(summary["would_execute"], 1)
+        self.assertEqual(self.dav.fs, before)
+        self.assertEqual(self.dav.move_calls, [])
+        row = self.store.list_tasks()[0]
+        self.assertIn("字幕：拟重命名 1 个", row["detail"])
+        self.assertIn(base + "SSNI-385-C.srt", self.dav.fs)
 
     def test_manual_confirm_flow(self):
         up, old, cand = self._ready(require_manual_confirm=True)
@@ -553,6 +608,343 @@ class ConcurrencyTests(CloudUpgraderCase):
         r2 = up.execute()
         self.assertEqual(r1["completed"], 1)
         self.assertEqual(r2["executed"], 0)
+
+
+class NewPathConversionTests(unittest.TestCase):
+    def test_webdav_cd2_path_conversion_and_no_duplicates(self):
+        self.assertEqual(
+            cu.normalize_config_cloud_path("/115open/云下载/a b", "/115open"),
+            "/云下载/a b",
+        )
+        self.assertEqual(
+            cu.normalize_config_cloud_path("/云下载/a b", "/115open"),
+            "/云下载/a b",
+        )
+        self.assertEqual(
+            cu.normalize_config_cloud_path(
+                "/dav/115open/%E4%BA%91%E4%B8%8B%E8%BD%BD/%E6%97%A5%E6%9C%AC-1080",
+                "/115open",
+            ),
+            "/云下载/日本-1080",
+        )
+        self.assertEqual(
+            cu.normalize_config_cloud_path(
+                "http://192.168.2.6:19798/dav/115open/云下载/x", "/115open"
+            ),
+            "/云下载/x",
+        )
+        self.assertEqual(
+            cu.to_cd2_path("/云下载/云端洗版临时目录", "/115open", "/115open"),
+            "/115open/云下载/云端洗版临时目录",
+        )
+        # Already-native path must not get a second /115open
+        self.assertEqual(
+            cu.internal_to_cd2_path("/115open/云下载/x", "/115open"),
+            "/115open/云下载/x",
+        )
+        self.assertEqual(
+            cu.to_cd2_path("/115open/云下载/x", "", "/115open"),
+            "/115open/云下载/x",
+        )
+        self.assertEqual(cu.to_cd2_path("/云下载/x", "", ""), "/云下载/x")
+
+    def test_webdav_build_url_avoids_double_dav_or_root(self):
+        dav = WebDAVClient("http://127.0.0.1:19798/dav")
+        url = dav.build_url("/dav/115open/云下载/a.mp4")
+        self.assertEqual(
+            url, "http://127.0.0.1:19798/dav/115open/%E4%BA%91%E4%B8%8B%E8%BD%BD/a.mp4"
+        )
+        self.assertNotIn("/dav/dav", url)
+        dav2 = WebDAVClient("http://host:19798/dav/115open")
+        url2 = dav2.build_url("/115open/云下载/a.mp4")
+        self.assertEqual(
+            url2, "http://host:19798/dav/115open/%E4%BA%91%E4%B8%8B%E8%BD%BD/a.mp4"
+        )
+        self.assertNotIn("/115open/115open", url2)
+
+    def test_resolve_exclude_dirs_forms_and_boundaries(self):
+        target = "/云下载/电视剧/日本-1080"
+        got = cu.resolve_exclude_dirs(
+            target,
+            ["日本-1080/日本-LTX\n日本-LTX-2,%E6%97%A5%E6%9C%AC-1080/%E8%8A%B1%E7%B5%AE"],
+            "",
+        )
+        self.assertEqual(
+            got,
+            [
+                target + "/日本-LTX",
+                target + "/日本-LTX-2",
+                target + "/花絮",
+            ],
+        )
+        rooted = cu.resolve_exclude_dirs(target, ["/云下载/电视剧/日本-1080/a b/子目录"], "")
+        self.assertEqual(rooted, [target + "/a b/子目录"])
+        with self.assertRaises(cu.CloudPathPolicyError):
+            cu.resolve_exclude_dirs(target, [target], "")
+        with self.assertRaises(cu.CloudPathPolicyError):
+            cu.resolve_exclude_dirs(target, ["/云下载/其他目录"], "")
+
+
+class FilterAndRecognitionTests(CloudUpgraderCase):
+    def test_exclude_subtrees_defaults_and_report_counts(self):
+        self.dav.add_file(TARGET + "/日本-LTX/ABC-100.mp4", 500 * MB)
+        self.dav.add_file(TARGET + "/日本-LTX/深层/ABC-101.mp4", 500 * MB)
+        self.dav.add_file(TARGET + "/日本-LTX-2/ABC-102.mp4", 500 * MB)
+        self.dav.add_file(TARGET + "/trailers/ABC-103.mp4", 500 * MB)
+        self.dav.add_file(TARGET + "/演员A/backdrops/ABC-104.mp4", 500 * MB)
+        self.dav.add_file(TARGET + "/演员A/extrafanart/1.mp4", 500 * MB)
+        self.dav.add_file(TARGET + "/演员A/ABC-200.mp4", 500 * MB)
+        self.dav.add_file(TEMP + "/ABC-200-LTX.mp4", 600 * MB)
+        up = self.make(exclude_dirs=["日本-1080/日本-LTX\n日本-LTX-2"])
+        rep = up.scan()
+        self.assertEqual(rep.video_files, 1)
+        self.assertEqual(rep.ready, 1)
+        self.assertGreaterEqual(rep.excluded_dirs, 5)
+        rows = self.store.list_tasks()
+        self.assertEqual([r["orig_name"] for r in rows], ["ABC-200.mp4"])
+        self.assertEqual(rows[0]["media_key"], "ABC-200")
+
+    def test_deep_recursive_parent_fallback_conflict_and_metadata_untouched(self):
+        deep = TARGET + "/JAV_output/演员分类/SSNI-378-C 演员名称"
+        self.dav.add_file(deep + "/SSNI-378-C.mp4", 500 * MB)
+        self.dav.add_file(deep + "/SSNI-378-C.nfo", 100)
+        self.dav.add_file(deep + "/SSNI-378-C-poster.jpg", 120)
+        self.dav.add_file(deep + "/fanart.jpg", 130)
+        self.dav.add_file(deep + "/extrafanart/1.jpg", 140)
+        fallback = TARGET + "/SSNI-380-C 演员/random title.mp4"
+        self.dav.add_file(fallback, 500 * MB)
+        conflict = TARGET + "/SSNI-379-C 演员/ABC-123.mp4"
+        self.dav.add_file(conflict, 500 * MB)
+        meta_before = {
+            deep + "/SSNI-378-C.nfo": dict(self.dav.fs[deep + "/SSNI-378-C.nfo"]),
+            deep + "/fanart.jpg": dict(self.dav.fs[deep + "/fanart.jpg"]),
+        }
+        rep = self.make().scan()
+        self.assertEqual(rep.video_files, 3)
+        rows = {r["orig_path"]: r for r in self.store.list_tasks()}
+        self.assertEqual(rows[deep + "/SSNI-378-C.mp4"]["media_key"], "SSNI-378")
+        self.assertEqual(rows[fallback]["media_key"], "SSNI-380")
+        self.assertEqual(rows[conflict]["status"], "SKIP")
+        self.assertIn("冲突", rows[conflict]["skip_reason"])
+        for meta in (deep + "/SSNI-378-C.nfo", deep + "/fanart.jpg"):
+            self.assertNotIn(meta, rows)
+            self.assertEqual(self.dav.fs[meta], meta_before[meta])
+
+
+class NamingSubtitleAndCandidateTests(CloudUpgraderCase):
+    def test_new_name_rules_and_c_confirmed_only_from_candidate(self):
+        self.dav.add_file(TARGET + "/演员A/ABC-123.mp4", 500 * MB)
+        self.dav.add_file(TEMP + "/[site] ABC-123 LTX 1080p.mkv", 600 * MB)
+        self.dav.add_file(TARGET + "/演员A/ABC-124-C.mp4", 500 * MB)
+        self.dav.add_file(TEMP + "/演员A/ABC-124-LTX.mp4", 600 * MB)
+        self.dav.add_file(TARGET + "/演员A/ABC-125.mp4", 500 * MB)
+        self.dav.add_file(TEMP + "/ABC-125-LTX-C.mp4", 600 * MB)
+        self.dav.add_file(TARGET + "/演员A/ABC-126.mp4", 500 * MB)
+        self.dav.add_file(TEMP + "/ABC-126-LTX.mp4", 600 * MB)
+        self.dav.add_file(TEMP + "/ABC-126-LTX.chs.srt", 1000)
+        rep = self.make().scan()
+        self.assertEqual(rep.ready, 4)
+        rows = {r["orig_name"]: r for r in self.store.list_tasks()}
+        self.assertEqual(rows["ABC-123.mp4"]["new_path"], TARGET + "/演员A/ABC-123-LTX.mkv")
+        self.assertEqual(rows["ABC-124-C.mp4"]["new_path"], TARGET + "/演员A/ABC-124-LTX.mp4")
+        self.assertEqual(rows["ABC-125.mp4"]["new_path"], TARGET + "/演员A/ABC-125-LTX-C.mp4")
+        self.assertEqual(rows["ABC-126.mp4"]["new_path"], TARGET + "/演员A/ABC-126-LTX-C.mp4")
+
+    def test_name_conflict_requires_review_and_never_overwrites(self):
+        self.dav.add_file(TARGET + "/演员A/ABC-127.mp4", 500 * MB)
+        existing = TARGET + "/演员A/ABC-127-LTX.mp4"
+        self.dav.add_file(existing, 500 * MB)
+        self.dav.add_file(TEMP + "/ABC-127-LTX.mp4", 600 * MB)
+        up = self.make()
+        up.scan()
+        rows = {r["orig_name"]: r for r in self.store.list_tasks()}
+        self.assertEqual(rows["ABC-127.mp4"]["status"], "NEEDS_REVIEW")
+        self.assertEqual(rows["ABC-127-LTX.mp4"]["status"], "UP_TO_DATE")
+        up.execute()
+        self.assertEqual(self.dav.fs[existing]["size"], 500 * MB)
+        self.assertEqual(self.dav.move_calls, [])
+
+    def test_subtitle_rename_execute_restore_and_metadata_preserved(self):
+        base = TARGET + "/演员A/"
+        old = base + "SSNI-378-C.mp4"
+        self.dav.add_file(old, 500 * MB)
+        subs = ["SSNI-378-C.srt", "SSNI-378-C.chs.ass", "SSNI-378-C.idx", "SSNI-378-C.sub"]
+        for name in subs:
+            self.dav.add_file(base + name, 1000)
+        unrelated = base + "SSNI-378-其他.srt"
+        nfo = base + "SSNI-378-C.nfo"
+        poster = base + "SSNI-378-C-poster.jpg"
+        self.dav.add_file(unrelated, 1000)
+        self.dav.add_file(nfo, 100)
+        self.dav.add_file(poster, 100)
+        self.dav.add_file(TEMP + "/SSNI-378-LTX-C.mp4", 600 * MB)
+        nfo_before = dict(self.dav.fs[nfo])
+        poster_before = dict(self.dav.fs[poster])
+        up = self.make()
+        rep = up.scan()
+        self.assertEqual(rep.ready, 1)
+        self.assertEqual(rep.subtitles_planned, 4)
+        row = self.store.list_tasks()[0]
+        plans = json.loads(row["subtitle_plan"])
+        self.assertEqual(sum(1 for p in plans if p["action"] == "rename"), 4)
+        summary = up.execute()
+        self.assertEqual(summary["completed"], 1)
+        new_video = base + "SSNI-378-LTX-C.mp4"
+        self.assertIn(new_video, self.dav.fs)
+        self.assertIn(BACKUP + "/演员A/SSNI-378-C.mp4", self.dav.fs)
+        expected_new_subs = [
+            "SSNI-378-LTX-C.srt",
+            "SSNI-378-LTX-C.chs.ass",
+            "SSNI-378-LTX-C.idx",
+            "SSNI-378-LTX-C.sub",
+        ]
+        for old_sub, new_sub in zip(subs, expected_new_subs):
+            self.assertIn(base + new_sub, self.dav.fs)
+            self.assertNotIn(base + old_sub, self.dav.fs)
+        self.assertIn(unrelated, self.dav.fs)
+        self.assertEqual(self.dav.fs[nfo], nfo_before)
+        self.assertEqual(self.dav.fs[poster], poster_before)
+        row = self.store.list_tasks()[0]
+        self.assertEqual(row["subtitle_status"], "renamed")
+        self.assertIn("已重命名", row["subtitle_detail"])
+        # Restore old video also restores subtitle names
+        res = up.restore_backup(row["id"])
+        self.assertTrue(res["ok"], res)
+        self.assertIn(old, self.dav.fs)
+        self.assertNotIn(new_video, self.dav.fs)
+        self.assertIn(base + "SSNI-378-C.srt", self.dav.fs)
+        self.assertNotIn(base + "SSNI-378-LTX-C.srt", self.dav.fs)
+        self.assertEqual(self.dav.fs[nfo], nfo_before)
+
+    def test_subtitle_conflict_keeps_old_and_no_overwrite(self):
+        base = TARGET + "/演员B/"
+        self.dav.add_file(base + "SSNI-381-C.mp4", 500 * MB)
+        old_sub = base + "SSNI-381-C.srt"
+        existing_new_sub = base + "SSNI-381-LTX-C.srt"
+        self.dav.add_file(old_sub, 1000)
+        self.dav.add_file(existing_new_sub, 9999)
+        self.dav.add_file(TEMP + "/SSNI-381-LTX-C.mp4", 600 * MB)
+        up = self.make()
+        up.scan()
+        row = self.store.list_tasks()[0]
+        plans = json.loads(row["subtitle_plan"])
+        self.assertEqual(plans[0]["action"], "keep")
+        self.assertIn("禁止覆盖", plans[0]["reason"])
+        up.execute()
+        self.assertIn(base + "SSNI-381-LTX-C.mp4", self.dav.fs)
+        self.assertIn(old_sub, self.dav.fs)
+        self.assertIn(existing_new_sub, self.dav.fs)
+        self.assertEqual(self.dav.fs[existing_new_sub]["size"], 9999)
+        row = self.store.list_tasks()[0]
+        self.assertEqual(row["subtitle_status"], "kept")
+
+    def test_subtitle_failure_reverts_already_moved(self):
+        base = TARGET + "/演员C/"
+        self.dav.add_file(base + "SSNI-382-C.mp4", 500 * MB)
+        old_ass = base + "SSNI-382-C.ass"
+        old_srt = base + "SSNI-382-C.srt"
+        self.dav.add_file(old_ass, 1000)
+        self.dav.add_file(old_srt, 1000)
+        self.dav.add_file(TEMP + "/SSNI-382-LTX-C.mp4", 600 * MB)
+        up = self.make()
+        up.scan()
+        self.dav.move_fail = lambda src, dst: dst.endswith("SSNI-382-LTX-C.srt")
+        summary = up.execute()
+        self.assertEqual(summary["completed"], 1)
+        self.assertIn(old_ass, self.dav.fs)
+        self.assertIn(old_srt, self.dav.fs)
+        self.assertNotIn(base + "SSNI-382-LTX-C.ass", self.dav.fs)
+        row = self.store.list_tasks()[0]
+        self.assertEqual(row["subtitle_status"], "failed")
+        self.assertIn("保留原字幕", row["subtitle_detail"])
+
+    def test_subtitle_ambiguous_association_kept(self):
+        video = {"path": TARGET + "/x/ABC-132.mp4", "name": "ABC-132.mp4", "orig_parent": TARGET + "/x"}
+        other = {"path": TARGET + "/x/ABC-132-C.mp4", "name": "ABC-132-C.mp4"}
+        subs = [{"path": TARGET + "/x/ABC-132-C.srt", "name": "ABC-132-C.srt"}]
+        plans = cu.build_subtitle_plan(video, "ABC-132-LTX.mp4", subs, [other], True, set())
+        self.assertEqual(plans[0]["action"], "keep")
+        self.assertIn("多个视频", plans[0]["reason"])
+
+    def test_subtitle_rename_disabled_keeps_original(self):
+        base = TARGET + "/演员E/"
+        self.dav.add_file(base + "SSNI-384.mp4", 500 * MB)
+        self.dav.add_file(base + "SSNI-384.srt", 1000)
+        self.dav.add_file(TEMP + "/SSNI-384-LTX.mp4", 600 * MB)
+        up = self.make(rename_subtitles=False)
+        up.scan()
+        up.execute()
+        self.assertIn(base + "SSNI-384.srt", self.dav.fs)
+        self.assertNotIn(base + "SSNI-384-LTX.srt", self.dav.fs)
+        row = self.store.list_tasks()[0]
+        self.assertEqual(row["subtitle_status"], "kept")
+
+    def test_expected_candidate_size_blocks_incomplete_download(self):
+        self.dav.add_file(TARGET + "/ABC-700.mp4", 500 * MB)
+        cand = TEMP + "/ABC-700-LTX.mp4"
+        self.dav.add_file(cand, 0)
+        rep0 = self.make().scan()
+        self.assertEqual(rep0.candidates_found, 0)
+        self.assertEqual(rep0.pending, 1)
+        avdb = MockAVdb({"ABC-700": [{"tid": 9, "size_bytes": 555}]})
+        up = self.make(avdb=avdb, submit_candidates=True, require_manual_confirm=True)
+        rep1 = up.scan()
+        self.assertEqual(rep1.submitted_downloads, 1)
+        row = [r for r in self.store.list_tasks() if r["media_key"] == "ABC-700"][0]
+        self.assertEqual(row["submitted_tid"], 9)
+        self.assertEqual(row["expected_size"], 555)
+        self.dav.fs[cand]["size"] = 100
+        up.scan()
+        row = [r for r in self.store.list_tasks() if r["media_key"] == "ABC-700"][0]
+        self.assertEqual(row["status"], "PENDING")
+        self.assertIn("尚未下载完整", row["skip_reason"])
+        self.assertEqual(self.dav.move_calls, [])
+        self.dav.fs[cand]["size"] = 555
+        up.scan()
+        row = [r for r in self.store.list_tasks() if r["media_key"] == "ABC-700"][0]
+        self.assertEqual(row["status"], "READY")
+        self.assertEqual(row["new_path"], TARGET + "/ABC-700-LTX.mp4")
+
+    def test_avdb_save_path_converted_to_cd2_native(self):
+        dav = MockDAV()
+        target = "/云下载/电视剧/日本-1080"
+        temp = "/云下载/临时"
+        backup = "/云下载/备份"
+        dav.add_file(target + "/ABC-710.mp4", 500 * MB)
+        dav.add_dir(temp)
+        dav.add_dir(backup)
+        avdb = MockAVdb({"ABC-710": [{"tid": 77}]})
+        up = cu.CloudUpgrader(
+            dav=dav, store=self.store, target_root=target, temp_root=temp,
+            backup_root=backup, region="JP", dry_run=False, require_manual_confirm=False,
+            request_interval=0.0, avdb=avdb, submit_candidates=True,
+            dav_root_prefix="/115open", cd2_root_prefix="/115open",
+            logger_fn=self.logs.append,
+        )
+        rep = up.scan()
+        self.assertEqual(rep.submitted_downloads, 1)
+        self.assertEqual(avdb.submitted[0]["save_path"], "/115open/云下载/临时")
+        self.assertNotIn("/115open/115open", avdb.submitted[0]["save_path"])
+
+    def test_recover_step_subtitles_applies_pending_rename(self):
+        base = TARGET + "/演员D/"
+        old = base + "SSNI-383-C.mp4"
+        old_sub = base + "SSNI-383-C.srt"
+        self.dav.add_file(old, 500 * MB)
+        self.dav.add_file(old_sub, 1000)
+        self.dav.add_file(TEMP + "/SSNI-383-LTX-C.mp4", 600 * MB)
+        up = self.make()
+        up.scan()
+        row = self.store.list_tasks()[0]
+        self.dav.fs[row["backup_path"]] = self.dav.fs.pop(old)
+        self.dav.fs[row["new_path"]] = self.dav.fs.pop(row["candidate_path"])
+        self.store.update_task(row["id"], status="EXECUTING", step="subtitles")
+        out = up.recover_interrupted(force=True)
+        self.assertEqual(out["completed"], 1)
+        self.assertIn(base + "SSNI-383-LTX-C.mp4", self.dav.fs)
+        self.assertIn(base + "SSNI-383-LTX-C.srt", self.dav.fs)
+        self.assertNotIn(old_sub, self.dav.fs)
+        self.assertEqual(self.store.get_task(row["id"])["status"], "COMPLETED")
 
 
 if __name__ == "__main__":

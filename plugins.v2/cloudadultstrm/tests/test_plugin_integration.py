@@ -8,13 +8,13 @@ import time
 import unittest
 from pathlib import Path
 
-from support import MockDAV, load_plugin_class
+from support import MockAVdb, MockDAV, load_plugin_class
 
 CloudAdultStrm = load_plugin_class()
 
-TARGET = "/115open/云下载/电视剧/日本-1080"
-TEMP = "/115open/云下载/云端洗版临时目录"
-BACKUP = "/115open/云下载/云端洗版备份"
+TARGET = "/云下载/电视剧/日本-1080"
+TEMP = "/云下载/云端洗版临时目录"
+BACKUP = "/云下载/云端洗版备份"
 MB = 1024 * 1024
 
 
@@ -118,8 +118,26 @@ class PluginIntegrationTests(unittest.TestCase):
         saved = p._saved_config
         self.assertFalse(saved.get("run_cu_scan_now"))
         self.assertFalse(saved.get("run_cu_execute_now"))
+        # Background one-shot threads finish; lock is released for subsequent tests
+        p.stop_service()
+        deadline = time.time() + 3
+        while p._cu_lock.locked() and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertFalse(p._cu_lock.locked())
         # Calling save again with same stale config would not re-trigger because stored flags are false
         time.sleep(0.05)
+
+    def test_one_shot_scan_actually_runs_and_records_result(self):
+        self.dav.add_file(TARGET + "/ABC-820.mp4", 500 * MB)
+        p = self.build_plugin(self.cloud_config(run_cu_scan_now=True))
+        deadline = time.time() + 3
+        while time.time() < deadline and p.get_data("last_cu_scan_summary") is None:
+            time.sleep(0.02)
+        summary = p.get_data("last_cu_scan_summary")
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary["video_files"], 1)
+        self.assertFalse(p._saved_config.get("run_cu_scan_now"))
+        self.assertEqual(len(p._cu_store.list_tasks()), 1)
 
     def test_form_has_new_tab_and_preserves_old_tabs(self):
         p = self.build_plugin({})
@@ -135,10 +153,14 @@ class PluginIntegrationTests(unittest.TestCase):
             "cu_require_manual_confirm", "run_cu_test_now", "run_cu_scan_now", "run_cu_dry_report_now",
             "run_cu_confirm_all_now", "run_cu_execute_now", "run_cu_pause_now", "run_cu_resume_now",
             "run_cu_recover_now", "run_cu_restore_now", "cu_restore_task_id",
+            "cu_exclude_dirs", "cu_dav_root_prefix", "cu_cd2_root_prefix", "cu_rename_subtitles",
         ):
             self.assertIn(key, models)
         self.assertFalse(defaults["cu_enabled"])
         self.assertTrue(defaults["cu_dry_run"])
+        self.assertEqual(defaults["cu_dav_root_prefix"], "/115open")
+        self.assertEqual(defaults["cu_cd2_root_prefix"], "/115open")
+        self.assertTrue(defaults["cu_rename_subtitles"])
         # original defaults preserved
         self.assertTrue(defaults["organize_dry_run"])
         self.assertFalse(defaults["ltx_enabled"])
@@ -175,6 +197,56 @@ class PluginIntegrationTests(unittest.TestCase):
         text_dump = str(page)
         self.assertIn("115 网盘直接洗版", text_dump)
         self.assertIn("COMPLETED", str(p._cu_store.list_tasks()[0]["status"]))
+
+    def test_dashboard_works_without_legacy_config_and_shows_required_metrics(self):
+        self.dav.add_file(TARGET + "/演员A/ABC-800.mp4", 500 * MB)
+        self.dav.add_file(TARGET + "/演员A/ABC-800-C.srt", 100)
+        self.dav.add_file(TARGET + "/日本-LTX/ABC-801.mp4", 500 * MB)
+        self.dav.add_file(TEMP + "/ABC-800-LTX-C.mp4", 600 * MB)
+        p = self.build_plugin(
+            self.cloud_config(cu_require_manual_confirm=True, cu_exclude_dirs="日本-LTX")
+        )
+        # No legacy zones / health / LTX / STRM data exist at all
+        self.assertIsNone(p.get_data("last_health_report"))
+        self.assertIsNone(p.get_data("last_ltx_summary"))
+        res = p.run_cloud_upgrade_task()
+        self.assertIsNotNone(res)
+        page = str(p.get_page())
+        self.assertNotIn("请先配置分区规则", page)
+        for text in (
+            "115 网盘直接洗版",
+            "扫描视频 1",
+            "排除目录 1",
+            "重复标识",
+            "候选文件 1",
+            "候选下载状态",
+            "字幕保留/重命名结果",
+            "回滚/恢复状态",
+            "最终文件（新路径）",
+            "备份路径",
+        ):
+            self.assertIn(text, page)
+        row = p._cu_store.list_tasks()[0]
+        self.assertIn(row["new_path"], page)
+        self.assertIn(row["backup_path"], page)
+        self.assertEqual(row["media_key"], "ABC-800")
+
+    def test_plugin_avdb_submit_uses_cd2_native_save_path(self):
+        self.dav.add_file(TARGET + "/ABC-810.mp4", 500 * MB)
+        avdb = MockAVdb({"ABC-810": [{"tid": 123, "size_bytes": 777}]})
+        cfg = self.cloud_config(
+            avdb_url="http://avdb.local", cu_submit_candidates=True, cu_require_manual_confirm=True
+        )
+        p = self.build_plugin(cfg)
+        p._build_avdb = lambda: avdb  # type: ignore[method-assign]
+        res = p.run_cloud_upgrade_scan_task()
+        self.assertIsNotNone(res)
+        self.assertEqual(res["submitted_downloads"], 1)
+        self.assertEqual(avdb.submitted[0]["save_path"], "/115open" + TEMP)
+        self.assertNotIn("/115open/115open", avdb.submitted[0]["save_path"])
+        row = p._cu_store.list_tasks()[0]
+        self.assertEqual(row["submitted_tid"], 123)
+        self.assertEqual(row["expected_size"], 777)
 
     def test_dashboard_status_filter(self):
         self.dav.add_file(TARGET + "/ABC-123.mp4", 500 * MB)

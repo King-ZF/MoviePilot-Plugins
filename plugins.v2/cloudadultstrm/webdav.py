@@ -45,6 +45,15 @@ class WebDAVClient:
 
     def build_url(self, path: str) -> str:
         norm = "/" + (path or "").lstrip("/")
+        base_path = urllib.parse.urlparse(self.base_url).path.rstrip("/")
+        # Never duplicate a '/dav' segment already present in the base URL path.
+        if base_path.endswith("/dav") and (norm == "/dav" or norm.startswith("/dav/")):
+            norm = norm[4:] or "/"
+        # Never duplicate a trailing root segment already included in base_url (e.g. /dav/115open).
+        base_tail = base_path.rsplit("/", 1)[-1] if base_path else ""
+        if base_tail and base_tail != "dav":
+            if norm == "/" + base_tail or norm.startswith("/" + base_tail + "/"):
+                norm = norm[len(base_tail) + 1:] or "/"
         return self.base_url + urllib.parse.quote(norm)
 
     def _dav_prefix_path(self) -> str:
