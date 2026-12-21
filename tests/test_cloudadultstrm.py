@@ -313,10 +313,10 @@ class TestCloudAdultStrm(unittest.TestCase):
                 cooldown_seconds=0,
                 wash_guard_seconds=300,
                 breaker_window_seconds=60,
-                breaker_max_events=2,
+                breaker_max_events=1,
             )
 
-            # Guard A: Wash sibling present -> MUST SKIP
+            # Guard A: Wash sibling present -> MUST SKIP (and MUST NOT consume breaker quota)
             f2_lib.unlink()
             (f2_lib_dir / "IPX-776-LTX破解.strm").write_text("new", encoding="utf-8")
             r_wash = deleter.handle_delete_event("/115media/adult/JP/IPX/IPX-776 田中柠檬 2021/IPX-776-UC.strm", async_run=False)
@@ -330,7 +330,7 @@ class TestCloudAdultStrm(unittest.TestCase):
             self.assertFalse(f1_in.exists())
             self.assertNotIn("/115open/media/adult/inbox/JP/ACHJ-094-LTX.mp4", dav.tree)
 
-            # Guard C: 3rd delete inside window (breaker_max_events=2) -> CIRCUIT_BREAKER
+            # Guard C: 2nd real delete inside window (breaker_max_events=1) -> CIRCUIT_BREAKER
             r_brk = deleter.handle_delete_event("/115media/adult/JP/OTHER/X-001/X-001.strm", async_run=False)
             self.assertEqual(r_brk["status"], "CIRCUIT_BREAKER")
 
@@ -1009,7 +1009,7 @@ class TestPluginV216Features(unittest.TestCase):
         self.assertIn("2. JUR-289｜栗山莉绪", text)
         self.assertIn("✅ 顺带结清上批在途（1 部）", text)
         self.assertIn("• IPZZ-727｜佐佐木纱希（发行 2025-08-12）", text)
-        self.assertIn("⏱️ 智能接力：+2m / +10m 自动搬运（洗完提前收工）", text)
+        self.assertIn("⏱️ 后续跟进：下载完成后自动整理转移（10 分钟内分 2 次轮询检测）", text)
         self.assertNotIn("**", text)
         self.assertNotIn("###", text)
         self.assertTrue(any(b[0] == "CAWB-060 · 伊藤舞雪" for b in blocks))
@@ -1034,7 +1034,16 @@ class TestPluginV216Features(unittest.TestCase):
         )
         self.assertNotIn("顺带结清", text_clean)
         self.assertNotIn("异常明细", text_clean)
-        self.assertNotIn("智能接力", text_clean)
+        self.assertNotIn("后续跟进", text_clean)
+
+        # Default 5-stage schedule renders as 2 小时内分 5 次轮询检测
+        _, text_default_relay, _ = CloudAdultStrm._format_ltx_report_notify(
+            rep_clean,
+            dry_run=False,
+            scheduled_followup=True,
+            delays=CloudAdultStrm.POST_LTX_ORGANIZE_DELAYS,
+        )
+        self.assertIn("⏱️ 后续跟进：下载完成后自动整理转移（2 小时内分 5 次轮询检测）", text_default_relay)
 
         # Single complete notification
         s_title, s_text, s_blocks = CloudAdultStrm._format_ltx_single_complete_notify(
@@ -2095,6 +2104,94 @@ class TestPluginV217Dashboard(unittest.TestCase):
         fb_w, fb_s = client.discover_ltx_sources()
         self.assertEqual(fb_w, ["ltx", "ltxjav"])
         self.assertEqual(fb_s, [])
+
+    def test_deleter_mass_wash_bypasses_breaker_and_dedups_alert(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inbox_dir = root / "inbox"
+            lib_dir = root / "lib"
+            inbox_dir.mkdir()
+            lib_dir.mkdir()
+            rule = ZoneRule(
+                "/115open/dl/JP",
+                "/115open/box/JP",
+                str(inbox_dir),
+                str(lib_dir),
+                "/115media/JP",
+                "JP",
+            )
+            idx = InodeIndex(root / "idx.db")
+            handoffs = []
+            notifies = []
+            audits = []
+            active_codes = {"ACT-001", "ACT-002", "ACT-003"}
+
+            # Create recycle marker for recycle-wash items
+            recycle_dir = lib_dir / ".ngi-wash-recycle" / "batch-1"
+            recycle_dir.mkdir(parents=True)
+            for i in range(1, 5):
+                (recycle_dir / f"REC-00{i}.strm").write_text("old", encoding="utf-8")
+
+            # Create sibling LTX strms for sibling-wash items
+            for i in range(1, 4):
+                d = lib_dir / "SIB" / f"SIB-00{i} Actor 2025"
+                d.mkdir(parents=True)
+                (d / f"SIB-00{i}-LTX破解.strm").write_text("new", encoding="utf-8")
+
+            deleter = SafeCloudDeleter(
+                rules=[rule],
+                index=idx,
+                dav=FakeDAV({}),
+                dry_run=False,
+                cooldown_seconds=0,
+                wash_guard_seconds=300,
+                breaker_window_seconds=60,
+                breaker_max_events=2,
+                audit_fn=lambda r: audits.append(r),
+                notify_fn=lambda t, b, blocks=None: notifies.append((t, b)),
+                on_wash_detected=lambda r, p, s: (handoffs.append(p.name) or True),
+                is_active_wash_fn=lambda r, p: any(c.lower() in p.name.lower() for c in active_codes),
+            )
+
+            # 10 rapid wash events (3 sibling + 4 recycle + 3 active) must NOT trip breaker
+            wash_paths = (
+                [f"/115media/JP/SIB/SIB-00{i} Actor 2025/SIB-00{i}.strm" for i in range(1, 4)]
+                + [f"/115media/JP/REC/REC-00{i} Actor 2025/REC-00{i}.strm" for i in range(1, 5)]
+                + [f"/115media/JP/ACT/ACT-00{i} Actor 2025/ACT-00{i}.strm" for i in range(1, 4)]
+            )
+            results = [deleter.handle_delete_event(p, async_run=False) for p in wash_paths]
+            self.assertEqual(len(results), 10)
+            self.assertTrue(all(r["status"] == "HANDED_OFF_TO_LTX" for r in results))
+            self.assertEqual(len(handoffs), 10)
+            self.assertEqual(len(notifies), 0)
+            self.assertEqual(sum(1 for a in audits if a["status"] == "CIRCUIT_BREAKER"), 0)
+
+            # 5 rapid non-wash deletes with breaker_max_events=2: first 2 pass, next 3 trip breaker, ONLY 1 notify
+            real_paths = [f"/115media/JP/REAL/REAL-00{i} Actor 2025/REAL-00{i}.strm" for i in range(1, 6)]
+            real_results = [deleter.handle_delete_event(p, async_run=False) for p in real_paths]
+            self.assertEqual(real_results[0]["status"], "SKIP_NO_INDEX")
+            self.assertEqual(real_results[1]["status"], "SKIP_NO_INDEX")
+            self.assertEqual(real_results[2]["status"], "CIRCUIT_BREAKER")
+            self.assertEqual(real_results[3]["status"], "CIRCUIT_BREAKER")
+            self.assertEqual(real_results[4]["status"], "CIRCUIT_BREAKER")
+            self.assertEqual(len(notifies), 1)
+            self.assertIn("非洗版删片事件", notifies[0][1])
+
+            # Active wash fallback status when on_wash_detected returns False
+            deleter_no_handoff = SafeCloudDeleter(
+                rules=[rule],
+                index=idx,
+                dav=FakeDAV({}),
+                dry_run=False,
+                cooldown_seconds=0,
+                wash_guard_seconds=300,
+                breaker_window_seconds=60,
+                breaker_max_events=2,
+                on_wash_detected=lambda r, p, s: False,
+                is_active_wash_fn=lambda r, p: "ACT-001" in p.name,
+            )
+            r_act = deleter_no_handoff.handle_delete_event("/115media/JP/ACT/ACT-001 Actor 2025/ACT-001.strm", async_run=False)
+            self.assertEqual(r_act["status"], "SKIP_WASH_ACTIVE")
 
 
 if __name__ == "__main__":

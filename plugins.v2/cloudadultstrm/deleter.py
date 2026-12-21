@@ -43,6 +43,7 @@ class SafeCloudDeleter:
         audit_fn: Optional[Callable[[dict], None]] = None,
         notify_fn: Optional[Callable[[str, str], None]] = None,
         on_wash_detected: Optional[Callable[[ZoneRule, Path, List[Path]], bool]] = None,
+        is_active_wash_fn: Optional[Callable[[ZoneRule, Path], bool]] = None,
     ) -> None:
         self.rules = rules
         self.index = index
@@ -56,7 +57,10 @@ class SafeCloudDeleter:
         self._audit = audit_fn or (lambda rec: None)
         self._notify = notify_fn or (lambda title, text: None)
         self._on_wash_detected = on_wash_detected
+        self._is_active_wash_fn = is_active_wash_fn
         self._event_times: Deque[float] = collections.deque()
+        self._breaker_open_until: float = 0.0
+        self._last_breaker_notify_at: float = 0.0
         self._lock = threading.Lock()
         self._in_flight: set = set()
 
@@ -126,14 +130,29 @@ class SafeCloudDeleter:
         return None
 
     def _check_circuit_breaker(self) -> bool:
-        """Returns True if allowed, False if circuit breaker tripped."""
+        """Returns True if allowed, False if circuit breaker tripped or currently open."""
         now = time.time()
         with self._lock:
             cutoff = now - self.breaker_window_seconds
             while self._event_times and self._event_times[0] < cutoff:
                 self._event_times.popleft()
+            if now < self._breaker_open_until:
+                self._breaker_open_until = now + self.breaker_window_seconds
+                return False
+            if len(self._event_times) >= self.breaker_max_events:
+                self._breaker_open_until = now + self.breaker_window_seconds
+                return False
             self._event_times.append(now)
-            return len(self._event_times) <= self.breaker_max_events
+            return True
+
+    def _should_notify_breaker(self) -> bool:
+        """Deduplicate breaker alert notifications to at most once per breaker window."""
+        now = time.time()
+        with self._lock:
+            if now - self._last_breaker_notify_at >= self.breaker_window_seconds:
+                self._last_breaker_notify_at = now
+                return True
+            return False
 
     def _has_recent_wash_activity(self, rule: ZoneRule, lib_path: Path) -> bool:
         if self.wash_guard_seconds <= 0:
@@ -206,31 +225,6 @@ class SafeCloudDeleter:
             if local_lib_path in self._in_flight:
                 return None
             self._in_flight.add(local_lib_path)
-
-        if not self._check_circuit_breaker():
-            with self._lock:
-                self._in_flight.discard(local_lib_path)
-            rec = self._make_record("CIRCUIT_BREAKER", rule.name, local_lib_path, detail=f"{self.breaker_window_seconds} 秒内删片超过 {self.breaker_max_events} 部，已自动熔断暂停", item_name=item_name)
-            self._log(f"[Deleter] CIRCUIT_BREAKER tripped on {local_lib_path}")
-            self._audit(rec)
-            trigger_target = item_name or local_lib_path
-            breaker_reason = (
-                f"在 {self.breaker_window_seconds} 秒内收到超过 {self.breaker_max_events} 条删片事件，"
-                "已自动熔断暂停云端删除！"
-            )
-            self._emit_notify(
-                "115成人STRM管家 · 批量删除熔断告警",
-                "\n".join([
-                    NOTIFY_DIVIDER,
-                    "🚨 触发熔断保护",
-                    f"• 原因：{breaker_reason}",
-                    f"• 触发：{trigger_target}",
-                ]),
-                blocks=[
-                    ("🚨 触发熔断保护", f"原因：{breaker_reason}\n触发：{trigger_target}"),
-                ],
-            )
-            return rec
 
         if async_run:
             t = threading.Thread(
@@ -333,6 +327,57 @@ class SafeCloudDeleter:
                 rec = self._make_record("SKIP_WASH_RECYCLE", rule.name, local_lib_path, detail="检测到近期洗版回收记录（保护不删 115）", item_name=item_name)
                 self._log(f"[Deleter] SKIP_WASH_RECYCLE {local_lib_path}")
                 self._audit(rec)
+                return rec
+
+            # Guard 2c: check if this code is actively tracked in SUBMITTED LTX wash queue
+            is_active_wash = False
+            if self._is_active_wash_fn:
+                try:
+                    is_active_wash = bool(self._is_active_wash_fn(rule, lib_p))
+                except Exception as exc:
+                    self._log(f"[Deleter] active wash check error for {local_lib_path}: {exc}")
+            if is_active_wash:
+                if self._on_wash_detected:
+                    try:
+                        if self._on_wash_detected(rule, lib_p, []):
+                            self._log(f"[Deleter] HANDED_OFF_TO_LTX (active-wash) {local_lib_path}")
+                            return self._make_record(
+                                "HANDED_OFF_TO_LTX",
+                                rule.name,
+                                local_lib_path,
+                                detail="命中在途 LTX 洗版队列，已交由洗版模块自动验收清理",
+                                item_name=item_name,
+                            )
+                    except Exception as exc:
+                        self._log(f"[Deleter] active wash handoff error for {local_lib_path}: {exc}")
+                rec = self._make_record("SKIP_WASH_ACTIVE", rule.name, local_lib_path, detail="命中在途 LTX 洗版队列（保护不删 115）", item_name=item_name)
+                self._log(f"[Deleter] SKIP_WASH_ACTIVE {local_lib_path}")
+                self._audit(rec)
+                return rec
+
+            # Circuit Breaker: evaluated ONLY on confirmed non-wash delete events
+            if not self._check_circuit_breaker():
+                rec = self._make_record("CIRCUIT_BREAKER", rule.name, local_lib_path, detail=f"{self.breaker_window_seconds} 秒内删片超过 {self.breaker_max_events} 部，已自动熔断暂停", item_name=item_name)
+                self._log(f"[Deleter] CIRCUIT_BREAKER tripped on {local_lib_path}")
+                self._audit(rec)
+                if self._should_notify_breaker():
+                    trigger_target = item_name or local_lib_path
+                    breaker_reason = (
+                        f"在 {self.breaker_window_seconds} 秒内收到超过 {self.breaker_max_events} 条非洗版删片事件，"
+                        "已自动熔断暂停云端删除！"
+                    )
+                    self._emit_notify(
+                        "115成人STRM管家 · 批量删除熔断告警",
+                        "\n".join([
+                            NOTIFY_DIVIDER,
+                            "🚨 触发熔断保护",
+                            f"• 原因：{breaker_reason}",
+                            f"• 触发：{trigger_target}",
+                        ]),
+                        blocks=[
+                            ("🚨 触发熔断保护", f"原因：{breaker_reason}\n触发：{trigger_target}"),
+                        ],
+                    )
                 return rec
 
             # Lookup inbox & cloud path from universal InodeIndex (with live fallback)

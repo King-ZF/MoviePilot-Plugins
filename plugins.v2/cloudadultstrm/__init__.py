@@ -65,7 +65,7 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端清洗转移、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
     plugin_icon = "https://raw.githubusercontent.com/ZACKLZ/MoviePilot-Plugins/main/icons/CloudAdultStrm.png?v=2"
-    plugin_version = "2.1.12"
+    plugin_version = "2.1.13"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -217,6 +217,7 @@ class CloudAdultStrm(_PluginBase):
             audit_fn=self._append_delete_audit,
             notify_fn=self._send_notify,
             on_wash_detected=self._on_wash_handoff_to_ltx,
+            is_active_wash_fn=self._is_active_ltx_wash,
         )
 
         # Handle one-click immediate actions (reset flags after triggering)
@@ -604,6 +605,16 @@ class CloudAdultStrm(_PluginBase):
             threading.Thread(target=_delayed, daemon=True, name=f"cas-ltx-fin-{code[:16]}").start()
         return False
 
+    def _is_active_ltx_wash(self, rule: ZoneRule, lib_p: Path) -> bool:
+        """Return True if lib_p belongs to a SUBMITTED LTX wash task in this zone."""
+        if not self._ltx_enabled or not self._ltx_store:
+            return False
+        code = parse_code(lib_p.name, rule.region) or parse_code(lib_p.parent.name, rule.region)
+        if not code:
+            return False
+        row = self._ltx_store.get(code.upper())
+        return bool(row and row.get("status") == "SUBMITTED" and row.get("zone_name") == rule.name)
+
     def _on_wash_handoff_to_ltx(self, rule: ZoneRule, lib_p: Path, sibling_strms: List[Path]) -> bool:
         """Event-driven handoff: when Emby delete event is caused by an active LTX wash, finalize it immediately
         and keep Emby delete audit table clean of wash noise."""
@@ -951,10 +962,16 @@ class CloudAdultStrm(_PluginBase):
                 blocks.append((code, detail))
 
         if scheduled_followup and delays:
-            mins_desc = " / ".join(f"+{int(round(d / 60.0))}m" for d in delays)
-            relay_body = f"{mins_desc} 自动搬运（洗完提前收工）"
-            lines.extend([NOTIFY_DIVIDER, f"⏱️ 智能接力：{relay_body}"])
-            blocks.append(("⏱️ 智能接力", relay_body))
+            count = len(delays)
+            max_mins = max(1, int(round(max(delays) / 60.0)))
+            window_desc = (
+                f"{max_mins // 60} 小时"
+                if max_mins >= 60 and max_mins % 60 == 0
+                else f"{max_mins} 分钟"
+            )
+            relay_body = f"下载完成后自动整理转移（{window_desc}内分 {count} 次轮询检测）"
+            lines.extend([NOTIFY_DIVIDER, f"⏱️ 后续跟进：{relay_body}"])
+            blocks.append(("⏱️ 后续跟进", relay_body))
 
         return title, "\n".join(lines), blocks
 
@@ -2498,6 +2515,7 @@ class CloudAdultStrm(_PluginBase):
             "SKIP_STILL_EXISTS": ("未删115·片源仍在", "default"),
             "SKIP_WASH_SIBLING": ("未删115·保留新版", "warning"),
             "SKIP_WASH_RECYCLE": ("未删115·刚洗版保护", "warning"),
+            "SKIP_WASH_ACTIVE": ("未删115·洗版进行中", "warning"),
             "SKIP_NO_INDEX": ("跳过无硬链strm", "default"),
             "SKIP_INBOX_GONE": ("未删115·本地已空", "default"),
             "SKIP_STILL_LINKED": ("未删115·仍有硬链", "warning"),
