@@ -36,6 +36,25 @@ from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
 
 from .avdb_client import AVdbClient, fetch_emby_dates_by_path
+from .cloud_upgrade import (
+    DEFAULT_OLD_CRACK_KEYWORDS as DEFAULT_CU_OLD_CRACK_KEYWORDS,
+    DEFAULT_TARGET_KEYWORDS as DEFAULT_CU_TARGET_KEYWORDS,
+    ST_COMPLETED,
+    ST_CONFIRMED,
+    ST_EXECUTING,
+    ST_FAILED,
+    ST_NEEDS_REVIEW,
+    ST_PENDING,
+    ST_READY,
+    ST_RESTORED,
+    ST_ROLLBACK_FAILED,
+    ST_ROLLED_BACK,
+    ST_SKIP,
+    ST_UP_TO_DATE,
+    CloudPathPolicyError,
+    CloudUpgradeStore,
+    CloudUpgrader,
+)
 from .deleter import SafeCloudDeleter
 from .inode_index import InodeIndex
 from .inspector import HealthInspector
@@ -67,7 +86,7 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端清洗转移、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
     plugin_icon = "https://raw.githubusercontent.com/ZACKLZ/MoviePilot-Plugins/main/icons/CloudAdultStrm.png?v=2"
-    plugin_version = "2.1.14"
+    plugin_version = "2.2.0"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -131,10 +150,36 @@ class CloudAdultStrm(_PluginBase):
     _ltx_emby_url: str = ""
     _ltx_emby_api_key: str = ""
 
+    # Module 5 (v2.2.0): Direct 115 Cloud Upgrade (pure WebDAV, no STRM/NFO/Emby)
+    _cu_enabled: bool = False
+    _cu_dry_run: bool = True
+    _cu_target_root: str = ""
+    _cu_temp_root: str = ""
+    _cu_backup_root: str = ""
+    _cu_recursive: bool = True
+    _cu_region: str = "JP"
+    _cu_target_keywords: str = DEFAULT_CU_TARGET_KEYWORDS
+    _cu_old_crack_keywords: str = DEFAULT_CU_OLD_CRACK_KEYWORDS
+    _cu_upgrade_censored: bool = True
+    _cu_upgrade_old_crack: bool = True
+    _cu_cron: str = "0 4 * * *"
+    _cu_max_per_run: int = 5
+    _cu_max_concurrency: int = 1
+    _cu_request_interval: float = 0.5
+    _cu_max_retries: int = 2
+    _cu_task_timeout: int = 900
+    _cu_breaker_threshold: int = 3
+    _cu_require_manual_confirm: bool = True
+    _cu_submit_candidates: bool = False
+    _cu_dashboard_status: str = ""
+
     # Helpers
     _index: Optional[InodeIndex] = None
     _ltx_store: Optional[LtxUpgradeStore] = None
+    _cu_store: Optional[CloudUpgradeStore] = None
     _deleter: Optional[SafeCloudDeleter] = None
+    _cu_lock = threading.Lock()
+    _cu_stop_event: Optional[threading.Event] = None
     _organize_lock = threading.Lock()
     _ltx_lock = threading.Lock()
     _post_ltx_stop_event: Optional[threading.Event] = None
@@ -146,6 +191,9 @@ class CloudAdultStrm(_PluginBase):
         if self._post_ltx_stop_event is not None:
             self._post_ltx_stop_event.set()
         self._post_ltx_stop_event = threading.Event()
+        if self._cu_stop_event is not None:
+            self._cu_stop_event.set()
+        self._cu_stop_event = threading.Event()
 
         self._enabled = bool(config.get("enabled", False))
         self._notify = bool(config.get("notify", True))
@@ -200,10 +248,34 @@ class CloudAdultStrm(_PluginBase):
         self._ltx_emby_url = (config.get("ltx_emby_url") or "").strip()
         self._ltx_emby_api_key = (config.get("ltx_emby_api_key") or "").strip()
 
+        # Module 5: Direct 115 Cloud Upgrade (disabled by default, pure WebDAV)
+        self._cu_enabled = bool(config.get("cu_enabled", False))
+        self._cu_dry_run = bool(config.get("cu_dry_run", True))
+        self._cu_target_root = (config.get("cu_target_root") or "").strip()
+        self._cu_temp_root = (config.get("cu_temp_root") or "").strip()
+        self._cu_backup_root = (config.get("cu_backup_root") or "").strip()
+        self._cu_recursive = bool(config.get("cu_recursive", True))
+        self._cu_region = (config.get("cu_region") or "JP").strip().upper() or "JP"
+        self._cu_target_keywords = config.get("cu_target_keywords") or DEFAULT_CU_TARGET_KEYWORDS
+        self._cu_old_crack_keywords = config.get("cu_old_crack_keywords") or DEFAULT_CU_OLD_CRACK_KEYWORDS
+        self._cu_upgrade_censored = bool(config.get("cu_upgrade_censored", True))
+        self._cu_upgrade_old_crack = bool(config.get("cu_upgrade_old_crack", True))
+        self._cu_cron = (config.get("cu_cron") or "0 4 * * *").strip()
+        self._cu_max_per_run = max(1, int(config.get("cu_max_per_run") or 5))
+        self._cu_max_concurrency = max(1, int(config.get("cu_max_concurrency") or 1))
+        self._cu_request_interval = max(0.0, float(config.get("cu_request_interval") or 0.5))
+        self._cu_max_retries = max(0, int(config.get("cu_max_retries") or 2))
+        self._cu_task_timeout = max(30, int(config.get("cu_task_timeout") or 900))
+        self._cu_breaker_threshold = max(1, int(config.get("cu_breaker_threshold") or 3))
+        self._cu_require_manual_confirm = bool(config.get("cu_require_manual_confirm", True))
+        self._cu_submit_candidates = bool(config.get("cu_submit_candidates", False))
+        self._cu_dashboard_status = (config.get("cu_dashboard_status") or "").strip()
+
         # Initialize SQLite stores
         data_dir = Path(self.get_data_path())
         self._index = InodeIndex(data_dir / "inode_index.db")
         self._ltx_store = LtxUpgradeStore(data_dir / "ltx_upgrade.db")
+        self._cu_store = CloudUpgradeStore(data_dir / "cloud_upgrade.db")
 
         dav = self._build_dav()
         self._deleter = SafeCloudDeleter(
@@ -242,6 +314,49 @@ class CloudAdultStrm(_PluginBase):
             if run_ltx_now:
                 threading.Thread(target=self.run_ltx_upgrade_task, daemon=True).start()
 
+        # Module 5 one-click actions (reset flags immediately so saving settings never re-triggers them)
+        cu_actions = (
+            "run_cu_test_now",
+            "run_cu_scan_now",
+            "run_cu_dry_report_now",
+            "run_cu_confirm_all_now",
+            "run_cu_execute_now",
+            "run_cu_pause_now",
+            "run_cu_resume_now",
+            "run_cu_recover_now",
+            "run_cu_restore_now",
+        )
+        triggered_cu = [k for k in cu_actions if bool(config.get(k, False))]
+        if triggered_cu:
+            for k in cu_actions:
+                config[k] = False
+            self.update_config(config)
+            restore_task_id = str(config.get("cu_restore_task_id") or "").strip()
+            if "run_cu_test_now" in triggered_cu:
+                threading.Thread(target=self.run_cloud_upgrade_test_task, daemon=True).start()
+            if "run_cu_scan_now" in triggered_cu:
+                threading.Thread(target=self.run_cloud_upgrade_scan_task, daemon=True).start()
+            if "run_cu_dry_report_now" in triggered_cu:
+                threading.Thread(
+                    target=lambda: self.run_cloud_upgrade_scan_task(dry_run_override=True),
+                    daemon=True,
+                ).start()
+            if "run_cu_confirm_all_now" in triggered_cu:
+                threading.Thread(target=self.run_cloud_upgrade_confirm_all, daemon=True).start()
+            if "run_cu_execute_now" in triggered_cu:
+                threading.Thread(target=self.run_cloud_upgrade_execute_task, daemon=True).start()
+            if "run_cu_pause_now" in triggered_cu:
+                self.run_cloud_upgrade_pause(True)
+            if "run_cu_resume_now" in triggered_cu:
+                self.run_cloud_upgrade_pause(False)
+            if "run_cu_recover_now" in triggered_cu:
+                threading.Thread(target=self.run_cloud_upgrade_recover_task, daemon=True).start()
+            if "run_cu_restore_now" in triggered_cu:
+                threading.Thread(
+                    target=lambda: self.run_cloud_upgrade_restore_task(restore_task_id),
+                    daemon=True,
+                ).start()
+
     def _build_avdb(self) -> Optional[AVdbClient]:
         if not self._avdb_url:
             return None
@@ -252,13 +367,14 @@ class CloudAdultStrm(_PluginBase):
             token=self._avdb_token,
         )
 
-    def _build_dav(self) -> Optional[WebDAVClient]:
+    def _build_dav(self, retries: int = 4) -> Optional[WebDAVClient]:
         if not self._webdav_url:
             return None
         return WebDAVClient(
             base_url=self._webdav_url,
             username=self._webdav_user,
             password=self._webdav_pass,
+            retries=retries,
         )
 
     def _resolve_notify_channel(self):
@@ -1057,6 +1173,16 @@ class CloudAdultStrm(_PluginBase):
                     "kwargs": {},
                 }
             )
+        if self._cu_enabled and self._cu_cron:
+            services.append(
+                {
+                    "id": "CloudAdultStrm_cloud_upgrade",
+                    "name": "115成人STRM · 115网盘直接洗版",
+                    "trigger": CronTrigger.from_crontab(self._cu_cron),
+                    "func": self.run_cloud_upgrade_task,
+                    "kwargs": {},
+                }
+            )
         return services
 
     def _has_pending_ltx_submissions(self) -> bool:
@@ -1182,6 +1308,320 @@ class CloudAdultStrm(_PluginBase):
         finally:
             self._ltx_lock.release()
 
+    # ------------------------------------------------------------------
+    # Module 5 (v2.2.0): Direct 115 Cloud Upgrade (pure WebDAV)
+    # ------------------------------------------------------------------
+    def _cu_config_error(self) -> str:
+        if not self._enabled:
+            return "插件未启用"
+        if not self._cu_enabled:
+            return "独立云端洗版模块未启用（请先在「115 网盘直接洗版」页签开启）"
+        if not self._webdav_url:
+            return "未配置 CD2 WebDAV 地址"
+        if not (self._cu_target_root and self._cu_temp_root and self._cu_backup_root):
+            return "未完整配置目标 / 临时 / 备份目录"
+        return ""
+
+    def _build_cloud_upgrader(self, dry_run_override: Optional[bool] = None) -> Optional[CloudUpgrader]:
+        if not self._webdav_url or self._cu_store is None:
+            return None
+        keep_toks = [x.strip() for x in self._extra_keep_tokens.replace("，", ",").split(",") if x.strip()]
+        junk_kws = [x.strip() for x in self._extra_junk_keywords.replace("，", ",").split(",") if x.strip()]
+        avdb = self._build_avdb() if self._cu_submit_candidates else None
+        return CloudUpgrader(
+            dav=self._build_dav(retries=self._cu_max_retries + 1),
+            store=self._cu_store,
+            target_root=self._cu_target_root,
+            temp_root=self._cu_temp_root,
+            backup_root=self._cu_backup_root,
+            region=self._cu_region,
+            recursive=self._cu_recursive,
+            target_keywords=self._cu_target_keywords,
+            old_crack_keywords=self._cu_old_crack_keywords,
+            upgrade_censored=self._cu_upgrade_censored,
+            upgrade_old_crack=self._cu_upgrade_old_crack,
+            dry_run=self._cu_dry_run if dry_run_override is None else bool(dry_run_override),
+            require_manual_confirm=self._cu_require_manual_confirm,
+            max_per_run=self._cu_max_per_run,
+            request_interval=self._cu_request_interval,
+            task_timeout_sec=self._cu_task_timeout,
+            breaker_threshold=self._cu_breaker_threshold,
+            small_ad_mb=self._small_ad_mb,
+            extra_junk_keywords=junk_kws,
+            keep_tokens=keep_toks,
+            avdb=avdb,
+            downloader=self._avdb_downloader,
+            submit_candidates=self._cu_submit_candidates,
+            logger_fn=lambda msg: logger.info(f"[CloudAdultStrm] {msg}"),
+            should_stop_fn=lambda: bool(self._cu_stop_event and self._cu_stop_event.is_set()),
+        )
+
+    @classmethod
+    def _format_cu_notify(
+        cls,
+        kind: str,
+        data: dict,
+    ) -> Tuple[str, str, List[Tuple[Optional[str], Optional[str]]]]:
+        mode_tag = "（演练模式）" if data.get("dry_run") else ""
+        if kind == "test":
+            ok = bool(data.get("ok"))
+            title = "115网盘直接洗版 · WebDAV 连接测试" + ("通过" if ok else "失败")
+            line = str(data.get("detail") or "")
+        elif kind == "scan":
+            title = f"115网盘直接洗版 · 扫描完成{mode_tag}"
+            line = (
+                f"视频 {data.get('video_files', 0)}｜已达标 {data.get('up_to_date', 0)}"
+                f"｜待处理 {data.get('pending', 0)}｜就绪 {data.get('ready', 0)}"
+                f"｜待确认 {data.get('needs_review', 0)}｜跳过 {data.get('skipped', 0)}"
+                f"｜候选 {data.get('candidates_found', 0)}｜报错 {data.get('errors', 0)}"
+            )
+        elif kind == "execute":
+            title = f"115网盘直接洗版 · 执行结果{mode_tag}"
+            line = (
+                f"完成 {data.get('completed', 0)}｜失败 {data.get('failed', 0)}"
+                f"｜已回滚 {data.get('rolled_back', 0)}｜演练计划 {data.get('would_execute', 0)}"
+                + ("｜已触发熔断暂停" if data.get("breaker_tripped") else "")
+            )
+        elif kind == "confirm":
+            title = "115网盘直接洗版 · 人工确认"
+            line = f"已确认 {data.get('confirmed', 0)} 个任务，等待执行"
+        elif kind == "recover":
+            title = "115网盘直接洗版 · 崩溃恢复检查"
+            line = (
+                f"处理中断任务 {data.get('recovered', 0)}｜确认完成 {data.get('completed', 0)}"
+                f"｜已回滚 {data.get('rolled_back', 0)}｜待人工 {data.get('needs_review', 0)}"
+                f"｜异常 {data.get('errors', 0)}"
+            )
+        elif kind == "restore":
+            title = "115网盘直接洗版 · 恢复备份旧文件"
+            line = str(data.get("detail") or "")
+        elif kind == "pause":
+            title = "115网盘直接洗版 · 任务状态"
+            line = "任务已暂停，所有自动执行将被阻止（仍可只读扫描）" if data.get("paused") else "任务已恢复"
+        elif kind == "error":
+            title = "115网盘直接洗版 · 配置或路径错误"
+            line = str(data.get("detail") or "")
+        else:
+            title = "115网盘直接洗版"
+            line = str(data.get("detail") or "")
+        text = "\n".join([NOTIFY_DIVIDER, line])
+        return title, text, [(title.split(" · ", 1)[-1], line)]
+
+    def _cu_prepare(self) -> Tuple[Optional[CloudUpgrader], str]:
+        err = self._cu_config_error()
+        if err:
+            return None, err
+        try:
+            up = self._build_cloud_upgrader()
+        except CloudPathPolicyError as exc:
+            return None, f"目录边界校验失败：{exc}"
+        if up is None:
+            return None, "未配置 WebDAV 地址"
+        return up, ""
+
+    def run_cloud_upgrade_test_task(self) -> Optional[dict]:
+        up, err = self._cu_prepare()
+        if err:
+            logger.warning(f"[CloudAdultStrm] {err}")
+            self._send_notify(*self._format_cu_notify("error", {"detail": err}))
+            return {"ok": False, "detail": err}
+        try:
+            res = up.test_connection()
+        except Exception as exc:
+            res = {"ok": False, "detail": str(exc)}
+        self._send_notify(*self._format_cu_notify("test", res))
+        return res
+
+    def run_cloud_upgrade_scan_task(self, dry_run_override: Optional[bool] = None) -> Optional[dict]:
+        up, err = self._cu_prepare()
+        if err:
+            logger.warning(f"[CloudAdultStrm] {err}")
+            self._send_notify(*self._format_cu_notify("error", {"detail": err}))
+            return None
+        if not self._cu_lock.acquire(blocking=False):
+            logger.info("[CloudAdultStrm] 云端洗版任务正在运行，跳过并发触发")
+            return None
+        try:
+            if dry_run_override is not None:
+                up = self._build_cloud_upgrader(dry_run_override=dry_run_override)
+            rep = up.scan()
+            summary = {
+                "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "dry_run": bool(up.dry_run),
+                **rep.to_dict(),
+            }
+            self.save_data("last_cu_scan_summary", summary)
+            logger.info(f"[CloudAdultStrm] 云端洗版扫描完成 (dry={up.dry_run}): {rep.to_dict()}")
+            if rep.pending or rep.ready or rep.needs_review or rep.skipped or rep.errors:
+                self._send_notify(*self._format_cu_notify("scan", summary))
+            return summary
+        except CloudPathPolicyError as exc:
+            msg = f"目录边界校验失败：{exc}"
+            logger.warning(f"[CloudAdultStrm] {msg}")
+            self._send_notify(*self._format_cu_notify("error", {"detail": msg}))
+            return None
+        except Exception as exc:
+            logger.error(f"[CloudAdultStrm] 云端洗版扫描异常：{exc}")
+            self._send_notify(*self._format_cu_notify("error", {"detail": f"扫描异常：{exc}"}))
+            return None
+        finally:
+            self._cu_lock.release()
+
+    def run_cloud_upgrade_confirm_all(self) -> dict:
+        if not self._cu_enabled or self._cu_store is None:
+            return {"confirmed": 0}
+        if not self._cu_lock.acquire(blocking=False):
+            return {"confirmed": 0}
+        try:
+            n = self._cu_store.list_tasks(statuses=(ST_READY,), limit=1000)
+            count = 0
+            for row in n:
+                if row.get("candidate_path"):
+                    self._cu_store.update_task(
+                        int(row["id"]), status=ST_CONFIRMED, detail="已人工确认，等待执行"
+                    )
+                    count += 1
+            data = {"confirmed": count}
+            if count:
+                self._send_notify(*self._format_cu_notify("confirm", data))
+            return data
+        finally:
+            self._cu_lock.release()
+
+    def run_cloud_upgrade_execute_task(self, force_recover: bool = False) -> Optional[dict]:
+        up, err = self._cu_prepare()
+        if err:
+            logger.warning(f"[CloudAdultStrm] {err}")
+            self._send_notify(*self._format_cu_notify("error", {"detail": err}))
+            return None
+        if not self._cu_lock.acquire(blocking=False):
+            logger.info("[CloudAdultStrm] 云端洗版任务正在运行，跳过并发触发")
+            return None
+        try:
+            summary = up.execute(force=force_recover)
+            summary["time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            summary["dry_run"] = bool(up.dry_run)
+            self.save_data("last_cu_execute_summary", summary)
+            logger.info(f"[CloudAdultStrm] 云端洗版执行完成: {summary}")
+            if (
+                summary.get("completed")
+                or summary.get("failed")
+                or summary.get("rolled_back")
+                or summary.get("would_execute")
+                or summary.get("breaker_tripped")
+                or summary.get("paused")
+            ):
+                if summary.get("paused") and not summary.get("completed"):
+                    self._send_notify(
+                        *self._format_cu_notify("pause", {"paused": True, "dry_run": bool(up.dry_run)})
+                    )
+                else:
+                    self._send_notify(*self._format_cu_notify("execute", summary))
+            return summary
+        except Exception as exc:
+            logger.error(f"[CloudAdultStrm] 云端洗版执行异常：{exc}")
+            self._send_notify(*self._format_cu_notify("error", {"detail": f"执行异常：{exc}"}))
+            return {"error": str(exc)}
+        finally:
+            self._cu_lock.release()
+
+    def run_cloud_upgrade_recover_task(self) -> Optional[dict]:
+        up, err = self._cu_prepare()
+        if err:
+            logger.warning(f"[CloudAdultStrm] {err}")
+            return None
+        if not self._cu_lock.acquire(blocking=False):
+            return None
+        try:
+            out = up.recover_interrupted(force=True)
+            logger.info(f"[CloudAdultStrm] 云端洗版恢复检查: {out}")
+            self._send_notify(*self._format_cu_notify("recover", out))
+            return out
+        except Exception as exc:
+            logger.error(f"[CloudAdultStrm] 云端洗版恢复检查异常：{exc}")
+            return {"error": str(exc)}
+        finally:
+            self._cu_lock.release()
+
+    def run_cloud_upgrade_pause(self, paused: bool) -> dict:
+        if self._cu_store is None:
+            return {"paused": False}
+        self._cu_store.set_paused(bool(paused))
+        data = {"paused": bool(paused)}
+        logger.info(f"[CloudAdultStrm] 云端洗版暂停状态={paused}")
+        self._send_notify(*self._format_cu_notify("pause", data))
+        return data
+
+    def run_cloud_upgrade_restore_task(self, task_id: str) -> Optional[dict]:
+        raw = str(task_id or "").strip()
+        if not raw.isdigit():
+            msg = "请填写要恢复的任务 ID（看板中的任务 #ID）"
+            self._send_notify(*self._format_cu_notify("error", {"detail": msg}))
+            return {"ok": False, "detail": msg}
+        up, err = self._cu_prepare()
+        if err:
+            logger.warning(f"[CloudAdultStrm] {err}")
+            self._send_notify(*self._format_cu_notify("error", {"detail": err}))
+            return {"ok": False, "detail": err}
+        if not self._cu_lock.acquire(blocking=False):
+            return {"ok": False, "detail": "云端洗版任务正在运行"}
+        try:
+            res = up.restore_backup(int(raw))
+            self._send_notify(*self._format_cu_notify("restore", res))
+            return res
+        except Exception as exc:
+            res = {"ok": False, "detail": f"恢复异常：{exc}"}
+            self._send_notify(*self._format_cu_notify("restore", res))
+            return res
+        finally:
+            self._cu_lock.release()
+
+    def run_cloud_upgrade_task(self) -> Optional[dict]:
+        """Scheduled entrypoint: scan then execute (respecting pause), under one lock."""
+        up, err = self._cu_prepare()
+        if err:
+            logger.warning(f"[CloudAdultStrm] {err}")
+            return None
+        if not self._cu_lock.acquire(blocking=False):
+            logger.info("[CloudAdultStrm] 云端洗版任务正在运行，跳过定时触发")
+            return None
+        try:
+            rep = up.scan()
+            scan_summary = {
+                "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "dry_run": bool(up.dry_run),
+                **rep.to_dict(),
+            }
+            self.save_data("last_cu_scan_summary", scan_summary)
+            if rep.pending or rep.ready or rep.needs_review or rep.skipped or rep.errors:
+                self._send_notify(*self._format_cu_notify("scan", scan_summary))
+            exec_summary: dict = {}
+            if not self._cu_store.is_paused():
+                exec_summary = up.execute()
+                exec_summary["time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                exec_summary["dry_run"] = bool(up.dry_run)
+                self.save_data("last_cu_execute_summary", exec_summary)
+                if (
+                    exec_summary.get("completed")
+                    or exec_summary.get("failed")
+                    or exec_summary.get("rolled_back")
+                    or exec_summary.get("would_execute")
+                    or exec_summary.get("breaker_tripped")
+                ):
+                    self._send_notify(*self._format_cu_notify("execute", exec_summary))
+            return {"scan": scan_summary, "execute": exec_summary}
+        except CloudPathPolicyError as exc:
+            msg = f"目录边界校验失败：{exc}"
+            logger.warning(f"[CloudAdultStrm] {msg}")
+            self._send_notify(*self._format_cu_notify("error", {"detail": msg}))
+            return None
+        except Exception as exc:
+            logger.error(f"[CloudAdultStrm] 云端洗版定时任务异常：{exc}")
+            self._send_notify(*self._format_cu_notify("error", {"detail": f"定时任务异常：{exc}"}))
+            return None
+        finally:
+            self._cu_lock.release()
+
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
         zone_presets = ["JP", "EN", "CN", "KR", "VR"]
         notify_channel_items = [
@@ -1276,6 +1716,7 @@ class CloudAdultStrm(_PluginBase):
                             {"component": "VTab", "props": {"value": "delete", "class": "text-none"}, "text": "Emby 删片清 115"},
                             {"component": "VTab", "props": {"value": "inspect", "class": "text-none"}, "text": "媒体库健康巡检"},
                             {"component": "VTab", "props": {"value": "ltx", "class": "text-none"}, "text": "LTX 破解洗版"},
+                            {"component": "VTab", "props": {"value": "cloud_upgrade", "class": "text-none"}, "text": "115 网盘直接洗版"},
                         ],
                     },
                     {"component": "VDivider", "props": {"class": "mb-2"}},
@@ -1686,6 +2127,134 @@ class CloudAdultStrm(_PluginBase):
                                     },
                                 ],
                             },
+                            # ── Tab 6: 115 网盘直接洗版（纯云端，不依赖 STRM/NFO/Emby） ──
+                            {
+                                "component": "VWindowItem",
+                                "props": {"value": "cloud_upgrade", "class": "pt-4 px-1"},
+                                "content": [
+                                    {
+                                        "component": "VRow",
+                                        "props": {"class": "mt-0"},
+                                        "content": [
+                                            {
+                                                "component": "VCol",
+                                                "props": {"cols": 12},
+                                                "content": [
+                                                    {
+                                                        "component": "VAlert",
+                                                        "props": {
+                                                            "type": "info",
+                                                            "variant": "tonal",
+                                                            "density": "compact",
+                                                            "text": "独立纯云端洗版：直接扫描 115 网盘真实视频文件，不依赖 STRM / NFO / 刮削器 / Emby / 本地硬链索引。默认关闭且默认演练模式；旧文件只移入备份目录、绝不删除；所有移动禁止覆盖（Overwrite:F）；不会删除任何目录。",
+                                                        },
+                                                    }
+                                                ],
+                                            }
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "props": {"class": "mt-1"},
+                                        "content": [
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "cu_enabled", "label": "启用独立云端洗版（默认关闭）"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "cu_dry_run", "label": "演练模式（只读扫描与计划，不真搬）"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "run_cu_test_now", "label": "测试 WebDAV 连接"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "run_cu_scan_now", "label": "立即扫描一次"}}]},
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "props": {"class": "mt-1"},
+                                        "content": [
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "cu_target_root", "label": "115 网盘目标媒体目录", "placeholder": "/115open/云下载/电视剧/日本-1080", "hint": "要洗版的真实视频所在目录（禁止网盘根目录；支持中文/空格路径）", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "cu_temp_root", "label": "云端临时接收目录", "placeholder": "/115open/云下载/云端洗版临时目录", "hint": "新版本候选文件先落在这里，不得与目标目录互相包含", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "cu_backup_root", "label": "旧文件备份 / 隔离目录", "placeholder": "/115open/云下载/云端洗版备份", "hint": "旧文件按原相对父目录备份到此处，不直接删除；不得与目标目录互相包含", "persistent-hint": True}}]},
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "props": {"class": "mt-1"},
+                                        "content": [
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "cu_recursive", "label": "递归扫描子目录（保留原目录结构）"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "cu_upgrade_censored", "label": "允许替换未破解旧版"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "cu_upgrade_old_crack", "label": "允许替换老破解旧版"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "cu_require_manual_confirm", "label": "需人工确认后才执行替换"}}]},
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "props": {"class": "mt-1"},
+                                        "content": [
+                                            {"component": "VCol", "props": {"cols": 12, "md": 2}, "content": [{"component": "VSelect", "props": {"model": "cu_region", "label": "标识符解析区域", "items": ["JP", "CN", "EN", "GENERIC"], "density": "compact"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "cu_target_keywords", "label": "目标版本匹配关键词（逗号分隔）", "placeholder": "LTX,LTX破解", "hint": "文件名命中这些词视为已达标或候选新版本", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "cu_old_crack_keywords", "label": "老破解识别关键词（逗号分隔）", "placeholder": "-U,-UC,-URC,-UCR,破解,无码,无码破解,UNCENSORED,LEAK", "hint": "以 - 开头的词按独立分隔符匹配，避免误伤", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 2}, "content": [{"component": "VSwitch", "props": {"model": "cu_submit_candidates", "label": "缺失候选时通过 AVdb 自动提交下载"}}]},
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "props": {"class": "mt-1"},
+                                        "content": [
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "run_cu_dry_report_now", "label": "生成演练报告（强制只读）"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "run_cu_confirm_all_now", "label": "确认所有待确认任务"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "run_cu_execute_now", "label": "执行已确认任务"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VCronField", "props": {"model": "cu_cron", "label": "定时扫描 Cron（需启用模块）", "placeholder": "0 4 * * *"}}]},
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "props": {"class": "mt-1"},
+                                        "content": [
+                                            {"component": "VCol", "props": {"cols": 12, "md": 2}, "content": [{"component": "VTextField", "props": {"model": "cu_max_per_run", "label": "单次最大处理数量", "type": "number"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 2}, "content": [{"component": "VTextField", "props": {"model": "cu_max_concurrency", "label": "最大并发数", "type": "number", "hint": "当前 v1 顺序执行以保安全，并发上限实际为 1", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "cu_request_interval", "label": "请求间隔 (秒)", "type": "number", "hint": "每个云端移动/删除操作之间的等待，降低 115 风控", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "cu_max_retries", "label": "WebDAV 最大重试次数", "type": "number"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 2}, "content": [{"component": "VTextField", "props": {"model": "cu_breaker_threshold", "label": "连续异常熔断阈值", "type": "number", "hint": "达到即暂停所有自动执行", "persistent-hint": True}}]},
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "props": {"class": "mt-1"},
+                                        "content": [
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "cu_task_timeout", "label": "任务超时时间 (秒)", "type": "number", "hint": "超过此时间仍未结束的 EXECUTING 任务会在恢复时重新核验", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSelect", "props": {"model": "cu_dashboard_status", "label": "看板任务状态筛选", "items": [{"title": "全部", "value": ""}, {"title": "待处理 PENDING", "value": "PENDING"}, {"title": "就绪 READY", "value": "READY"}, {"title": "已确认 CONFIRMED", "value": "CONFIRMED"}, {"title": "待人工确认 NEEDS_REVIEW", "value": "NEEDS_REVIEW"}, {"title": "处理中 EXECUTING", "value": "EXECUTING"}, {"title": "成功 COMPLETED", "value": "COMPLETED"}, {"title": "跳过 SKIP", "value": "SKIP"}, {"title": "失败 FAILED", "value": "FAILED"}, {"title": "已回滚 ROLLED_BACK", "value": "ROLLED_BACK"}, {"title": "回滚失败 ROLLBACK_FAILED", "value": "ROLLBACK_FAILED"}, {"title": "已达标 UP_TO_DATE", "value": "UP_TO_DATE"}, {"title": "已恢复 RESTORED", "value": "RESTORED"}], "density": "compact"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "run_cu_pause_now", "label": "暂停任务"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "run_cu_resume_now", "label": "恢复任务"}}]},
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "props": {"class": "mt-1"},
+                                        "content": [
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "run_cu_recover_now", "label": "重启恢复检查（重新核验云端状态）"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "cu_restore_task_id", "label": "要恢复备份的任务 ID", "placeholder": "看板中的任务 #ID", "hint": "仅用于「恢复已备份的旧文件」", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "run_cu_restore_now", "label": "恢复已备份的旧文件"}}]},
+                                        ],
+                                    },
+                                    {
+                                        "component": "VRow",
+                                        "props": {"class": "mt-2"},
+                                        "content": [
+                                            {
+                                                "component": "VCol",
+                                                "props": {"cols": 12},
+                                                "content": [
+                                                    {
+                                                        "component": "VAlert",
+                                                        "props": {
+                                                            "type": "warning",
+                                                            "variant": "tonal",
+                                                            "density": "compact",
+                                                            "text": "安全限制：当前版本只支持旧文件移入备份目录（不提供永久删除）；同标识符多文件、多分段视频、候选不唯一、无法解析标识符、疑似广告文件一律跳过并记录原因；所有一次性开关仅在保存设置时触发一次并立即复位，不会因为重复保存而重放历史任务。",
+                                                        },
+                                                    }
+                                                ],
+                                            }
+                                        ],
+                                    },
+                                ],
+                            },
                         ],
                     },
                 ],
@@ -1742,10 +2311,41 @@ class CloudAdultStrm(_PluginBase):
             "ltx_batch_limit": 5,
             "ltx_emby_url": "",
             "ltx_emby_api_key": "",
+            "cu_enabled": False,
+            "cu_dry_run": True,
+            "cu_target_root": "",
+            "cu_temp_root": "",
+            "cu_backup_root": "",
+            "cu_recursive": True,
+            "cu_region": "JP",
+            "cu_target_keywords": DEFAULT_CU_TARGET_KEYWORDS,
+            "cu_old_crack_keywords": DEFAULT_CU_OLD_CRACK_KEYWORDS,
+            "cu_upgrade_censored": True,
+            "cu_upgrade_old_crack": True,
+            "cu_cron": "0 4 * * *",
+            "cu_max_per_run": 5,
+            "cu_max_concurrency": 1,
+            "cu_request_interval": 0.5,
+            "cu_max_retries": 2,
+            "cu_task_timeout": 900,
+            "cu_breaker_threshold": 3,
+            "cu_require_manual_confirm": True,
+            "cu_submit_candidates": False,
+            "cu_dashboard_status": "",
+            "cu_restore_task_id": "",
             "run_organize_now": False,
             "run_rebuild_index_now": False,
             "run_inspect_now": False,
             "run_ltx_now": False,
+            "run_cu_test_now": False,
+            "run_cu_scan_now": False,
+            "run_cu_dry_report_now": False,
+            "run_cu_confirm_all_now": False,
+            "run_cu_execute_now": False,
+            "run_cu_pause_now": False,
+            "run_cu_resume_now": False,
+            "run_cu_recover_now": False,
+            "run_cu_restore_now": False,
         }
 
     @staticmethod
@@ -2437,6 +3037,173 @@ class CloudAdultStrm(_PluginBase):
             ],
         }
 
+    _CU_STATUS_STYLE: Dict[str, Tuple[str, str]] = {
+        ST_UP_TO_DATE: ("已达标", "success"),
+        ST_PENDING: ("待候选", "info"),
+        ST_READY: ("待确认", "warning"),
+        ST_CONFIRMED: ("已确认·待执行", "primary"),
+        ST_NEEDS_REVIEW: ("待人工确认", "warning"),
+        ST_SKIP: ("跳过", "default"),
+        ST_EXECUTING: ("处理中", "warning"),
+        ST_COMPLETED: ("成功", "success"),
+        ST_FAILED: ("失败", "error"),
+        ST_ROLLED_BACK: ("已回滚", "info"),
+        ST_ROLLBACK_FAILED: ("回滚失败", "error"),
+        ST_RESTORED: ("已恢复备份", "primary"),
+    }
+
+    def _build_cu_dashboard_section(self) -> Optional[dict]:
+        if self._cu_store is None:
+            return None
+        counts = self._cu_store.counts_by_status()
+        last_scan_at = self._cu_store.get_meta("last_scan_at", "")
+        if not counts and not last_scan_at:
+            return None
+        paused = self._cu_store.is_paused()
+        filter_status = (self._cu_dashboard_status or "").strip().upper()
+        task_rows = self._cu_store.list_tasks(
+            statuses=[filter_status] if filter_status else None, limit=200
+        )
+        stat_defs = [
+            ("扫描文件总数", counts.get(ST_UP_TO_DATE, 0) + counts.get(ST_PENDING, 0)
+             + counts.get(ST_READY, 0) + counts.get(ST_CONFIRMED, 0)
+             + counts.get(ST_NEEDS_REVIEW, 0) + counts.get(ST_SKIP, 0)
+             + counts.get(ST_EXECUTING, 0) + counts.get(ST_COMPLETED, 0)
+             + counts.get(ST_FAILED, 0) + counts.get(ST_ROLLED_BACK, 0)
+             + counts.get(ST_ROLLBACK_FAILED, 0) + counts.get(ST_RESTORED, 0), "default"),
+            ("已达标", counts.get(ST_UP_TO_DATE, 0), "success"),
+            ("待处理", counts.get(ST_PENDING, 0), "info"),
+            ("待确认", counts.get(ST_READY, 0) + counts.get(ST_CONFIRMED, 0), "warning"),
+            ("待人工确认", counts.get(ST_NEEDS_REVIEW, 0), "warning"),
+            ("处理中", counts.get(ST_EXECUTING, 0), "warning"),
+            ("成功", counts.get(ST_COMPLETED, 0), "success"),
+            ("跳过", counts.get(ST_SKIP, 0), "default"),
+            ("失败", counts.get(ST_FAILED, 0) + counts.get(ST_ROLLBACK_FAILED, 0), "error"),
+            ("已回滚", counts.get(ST_ROLLED_BACK, 0), "info"),
+        ]
+        chip_row = {
+            "component": "VRow",
+            "props": {"class": "mt-1"},
+            "content": [
+                {
+                    "component": "VCol",
+                    "props": {"cols": 12},
+                    "content": [
+                        {
+                            "component": "div",
+                            "props": {"class": "d-flex flex-wrap ga-1"},
+                            "content": [self._stat_chip(f"{label} {val}", color) for label, val, color in stat_defs],
+                        }
+                    ],
+                }
+            ],
+        }
+
+        def _cell(text: str, tooltip: Optional[str] = None) -> dict:
+            props: Dict[str, Any] = {}
+            if tooltip:
+                props["title"] = tooltip
+            return {"component": "td", "text": str(text or "-"), "props": props}
+
+        rows = []
+        for rec in task_rows:
+            st = str(rec.get("status") or "")
+            st_label, st_color = self._CU_STATUS_STYLE.get(st, (st, "default"))
+            orig_path = str(rec.get("orig_path") or "")
+            cand_path = str(rec.get("candidate_path") or "")
+            backup_path = str(rec.get("backup_path") or "")
+            reason = str(rec.get("skip_reason") or "")
+            detail = str(rec.get("detail") or "")
+            rows.append(
+                {
+                    "component": "tr",
+                    "content": [
+                        {"component": "td", "text": f"#{rec.get('id')}"},
+                        _cell(rec.get("media_key") or "-"),
+                        _cell(rec.get("orig_name") or "-", orig_path),
+                        _cell(orig_path, orig_path),
+                        _cell(cand_path or "-", cand_path),
+                        self._status_chip_td(f"{st_label}" + ("·演练" if "演练" in detail else ""), st_color),
+                        _cell(backup_path or "-", backup_path),
+                        _cell(reason or detail or "-", f"{reason}\n{detail}".strip()),
+                        _cell(self._short_time(rec.get("created_at"))),
+                        _cell(self._short_time(rec.get("updated_at"))),
+                    ],
+                }
+            )
+        if not rows:
+            rows.append(
+                {
+                    "component": "tr",
+                    "content": [
+                        {
+                            "component": "td",
+                            "props": {"colspan": 10, "class": "text-caption text-medium-emphasis"},
+                            "text": "当前筛选条件下暂无任务记录",
+                        }
+                    ],
+                }
+            )
+
+        alert_text = (
+            f"115 网盘直接洗版 · 纯云端独立任务看板 ｜ 最近扫描：{last_scan_at or '-'}"
+            f" ｜ 任务总数：{self._cu_store.count_scanned_total()} ｜ 运行状态：{'已暂停' if paused else '正常'}"
+            f" ｜ 当前筛选：{filter_status or '全部'}（可在配置页「看板任务状态筛选」切换）"
+        )
+        table = {
+            "component": "VTable",
+            "props": {"hover": True, "density": "compact"},
+            "content": [
+                {
+                    "component": "thead",
+                    "content": [
+                        {
+                            "component": "tr",
+                            "content": [
+                                {"component": "th", "text": "ID"},
+                                {"component": "th", "text": "媒体标识符"},
+                                {"component": "th", "text": "原文件名称"},
+                                {"component": "th", "text": "原文件位置"},
+                                {"component": "th", "text": "新文件信息"},
+                                {"component": "th", "text": "当前状态"},
+                                {"component": "th", "text": "备份位置"},
+                                {"component": "th", "text": "跳过/失败原因与说明"},
+                                {"component": "th", "text": "创建时间"},
+                                {"component": "th", "text": "最后更新"},
+                            ],
+                        }
+                    ],
+                },
+                {"component": "tbody", "content": rows},
+            ],
+        }
+        alert = {
+            "component": "VAlert",
+            "props": {"type": "warning" if paused else "info", "variant": "tonal", "text": alert_text},
+        }
+        return {
+            "component": "VRow",
+            "props": {"class": "mt-2"},
+            "content": [
+                {
+                    "component": "VCol",
+                    "props": {"cols": 12},
+                    "content": [
+                        {
+                            "component": "div",
+                            "props": {"class": "d-flex align-center mb-1"},
+                            "content": [
+                                {"component": "div", "props": {"class": "text-subtitle-1"}, "text": "115 网盘直接洗版（独立云端模式）"},
+                            ],
+                        },
+                        alert,
+                        chip_row,
+                        table,
+                    ],
+                }
+            ],
+        }
+
     def get_page(self) -> List[dict]:
         health = self.get_data("last_health_report") or {}
         del_audit = self.get_data("delete_audit") or []
@@ -2814,6 +3581,14 @@ class CloudAdultStrm(_PluginBase):
                 )
             )
 
+        # 6. Direct 115 cloud upgrade dashboard (isolated from STRM audits)
+        try:
+            cu_section = self._build_cu_dashboard_section()
+            if cu_section:
+                sections.append(cu_section)
+        except Exception as exc:
+            logger.warning(f"[CloudAdultStrm] 云端洗版看板渲染异常：{exc}")
+
         if history_panels:
             sections.append(
                 {
@@ -2848,3 +3623,5 @@ class CloudAdultStrm(_PluginBase):
     def stop_service(self) -> None:
         if self._post_ltx_stop_event is not None:
             self._post_ltx_stop_event.set()
+        if self._cu_stop_event is not None:
+            self._cu_stop_event.set()

@@ -13,6 +13,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
 from pathlib import PurePosixPath
 from typing import Dict, List, Optional, Tuple
 
@@ -93,7 +94,8 @@ class WebDAVClient:
         body = (
             b'<?xml version="1.0" encoding="utf-8"?>'
             b'<d:propfind xmlns:d="DAV:">'
-            b"<d:prop><d:resourcetype/><d:getcontentlength/></d:prop>"
+            b"<d:prop><d:resourcetype/><d:getcontentlength/>"
+            b"<d:getlastmodified/><d:getetag/></d:prop>"
             b"</d:propfind>"
         )
         status, xml_bytes = self.request(
@@ -113,6 +115,8 @@ class WebDAVClient:
             href = ""
             is_dir = False
             size = 0
+            mtime = 0.0
+            etag = ""
             for child in resp_el:
                 tag = child.tag.split("}", 1)[-1]
                 if tag == "href":
@@ -127,6 +131,13 @@ class WebDAVClient:
                                 size = int(node.text)
                             except ValueError:
                                 size = 0
+                        elif ntag == "getlastmodified" and node.text:
+                            try:
+                                mtime = parsedate_to_datetime(node.text).timestamp()
+                            except (TypeError, ValueError, OverflowError):
+                                mtime = 0.0
+                        elif ntag == "getetag" and node.text:
+                            etag = node.text.strip().strip('"')
             if href.startswith("http://") or href.startswith("https://"):
                 href = urllib.parse.urlparse(href).path
             href = urllib.parse.unquote(href).rstrip("/")
@@ -137,7 +148,16 @@ class WebDAVClient:
             if not href:
                 continue
             name = href.rsplit("/", 1)[-1]
-            rows.append({"path": href, "name": name, "is_dir": is_dir, "size": size})
+            rows.append(
+                {
+                    "path": href,
+                    "name": name,
+                    "is_dir": is_dir,
+                    "size": size,
+                    "mtime": mtime,
+                    "etag": etag,
+                }
+            )
         return rows
 
     def stat(self, path: str) -> Optional[dict]:
