@@ -65,7 +65,7 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端清洗转移、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
     plugin_icon = "https://raw.githubusercontent.com/ZACKLZ/MoviePilot-Plugins/main/icons/CloudAdultStrm.png?v=2"
-    plugin_version = "2.1.11"
+    plugin_version = "2.1.12"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"

@@ -1985,6 +1985,117 @@ class TestPluginV217Dashboard(unittest.TestCase):
             self.assertEqual(ltx_tbody[0]["content"][1]["text"], "JUR-390")
             self.assertEqual(ltx_tbody[0]["content"][2]["text"], "新妻ゆうか")
 
+    def test_v2112_dynamic_ltx_discovery_equal_priority_and_go_pagination(self):
+        from cloudadultstrm.avdb_client import AVdbClient
+
+        # 1) Equal priority across ltx / ltxjav / x1080x LTX section, ordered by publish_date desc
+        a_sht_sub = {"tid": 10, "website": "sehuatang", "section": "中文字幕", "title": "ABC-1 [LTX] 中字", "publish_date": "2025-01-01"}
+        a_ltx_old = {"tid": 999, "website": "ltx", "section": "LTX破解", "title": "ABC-1", "publish_date": "2026-01-01"}
+        a_ltxjav_new = {"tid": 100, "website": "ltxjav", "section": "LTXJAV", "title": "ABC-1", "publish_date": "2026-12-01"}
+        a_x1080_mid = {"tid": 500, "website": "x1080x", "section": "LTX", "title": "ABC-1", "publish_date": "2026-06-01"}
+        a_regular_kw = {"tid": 9999, "website": "sehuatang", "section": "亚洲无码", "title": "ABC-1 [LTX模型]", "publish_date": "2026-12-20"}
+        self.assertEqual(AVdbClient._article_priority(a_ltx_old)[0], 2)
+        self.assertEqual(AVdbClient._article_priority(a_ltxjav_new)[0], 2)
+        self.assertEqual(AVdbClient._article_priority(a_x1080_mid)[0], 2)
+        ordered = sorted(
+            [a_regular_kw, a_ltx_old, a_x1080_mid, a_ltxjav_new, a_sht_sub],
+            key=AVdbClient._article_priority,
+            reverse=True,
+        )
+        self.assertEqual([x["website"] for x in ordered], ["sehuatang", "ltxjav", "x1080x", "ltx", "sehuatang"])
+        self.assertEqual(ordered[0]["section"], "中文字幕")
+        self.assertEqual(ordered[-1]["section"], "亚洲无码")
+
+        # 2) Dynamic discovery picks up ltx / ltxjav / future ltx4k + x1080x/LTX + future sehuatang/LTX模型, ignores removed sites
+        calls = []
+        client = AVdbClient("http://avdb.local", token="tok")
+
+        def fake_req(method, path, body=None, params=None, retry_auth=True):
+            calls.append((method, path, body))
+            if path == "/api/v1/articles/categories":
+                return {
+                    "code": 0,
+                    "data": [
+                        {"website": "ltx", "name": "LTX破解", "count": 1},
+                        {"website": "ltxjav", "name": "LTXJAV", "count": 2},
+                        {"website": "ltx4k", "name": "超清", "count": 1},
+                        {"website": "x1080x", "name": "LTX", "count": 1},
+                        {"website": "sehuatang", "name": "LTX模型", "count": 1},
+                        {"website": "sehuatang", "name": "亚洲有码", "count": 100},
+                    ],
+                }
+            if path == "/api/v1/articles/search":
+                page = body.get("page", 1)
+                if body.get("number") == "ABF-408":
+                    return {
+                        "code": 0,
+                        "data": {
+                            "total": 2,
+                            "hasMore": False,
+                            "items": [
+                                {"tid": 11, "website": "sehuatang", "section": "亚洲有码", "number": "ABF-408", "title": "ABF-408 普通版", "publish_date": "2026-12-10"},
+                                {"tid": 12, "website": "ltxjav", "section": "LTXJAV", "number": "ABF-408", "title": "ABF-408 无LTX字样", "publish_date": "2026-12-12"},
+                            ],
+                        },
+                    }
+                if body.get("website") == "ltxjav":
+                    if page == 1:
+                        return {
+                            "code": 0,
+                            "data": {
+                                "total": 2,
+                                "hasMore": True,
+                                "items": [{"tid": 101, "website": "ltxjav", "section": "LTXJAV", "number": "ABF-408", "title": "无LTX字样标题1", "publish_date": "2026-12-10"}],
+                            },
+                        }
+                    return {
+                        "code": 0,
+                        "data": {
+                            "total": 2,
+                            "hasMore": False,
+                            "items": [{"tid": 102, "website": "ltxjav", "section": "LTXJAV", "number": "SONE-804", "title": "无LTX字样标题2", "publish_date": "2026-12-11"}],
+                        },
+                    }
+                if body.get("website") == "ltx4k":
+                    return {"code": 0, "data": {"total": 1, "hasMore": False, "items": [{"tid": 201, "website": "ltx4k", "section": "超清", "number": "MIDA-999", "title": "新分类", "publish_date": "2026-12-19"}]}}
+                if body.get("website") == "sehuatang" and body.get("section") == "LTX模型":
+                    return {"code": 0, "data": {"total": 1, "hasMore": False, "items": [{"tid": 301, "website": "sehuatang", "section": "LTX模型", "number": "SSIS-555", "title": "新版块无关键词", "publish_date": "2026-12-20"}]}}
+                if body.get("keyword") == "LTX":
+                    return {"code": 0, "data": {"total": 1, "hasMore": False, "items": [{"tid": 401, "website": "sehuatang", "section": "亚洲无码", "number": "IPZZ-777", "title": "普通标题", "resource_tags": '["LTX"]', "publish_date": "2026-12-18"}]}}
+                return {"code": 0, "data": {"total": 0, "hasMore": False, "items": []}}
+            if path == "/api/v1/download-log/search":
+                if body.get("website") == "ltxjav":
+                    return {"code": 0, "data": {"total": 1, "hasMore": False, "items": [{"number": "SNOS-237", "website": "ltxjav", "section": "LTXJAV", "title": "SNOS-237 [4K] 无LTX字样", "status": "submitted"}]}}
+                if body.get("website") == "sehuatang" and body.get("section") == "LTX模型":
+                    return {"code": 0, "data": {"total": 1, "hasMore": False, "items": [{"number": "SSIS-555", "website": "sehuatang", "section": "LTX模型", "title": "新版块历史", "status": "submitted"}]}}
+                return {"code": 0, "data": {"total": 0, "hasMore": False, "items": []}}
+            return {"code": 0, "data": {"items": []}}
+
+        client._request_json = fake_req
+        websites, sections = client.discover_ltx_sources()
+        self.assertEqual(websites, ["ltx", "ltxjav", "ltx4k"])
+        self.assertEqual(sections, [("x1080x", "LTX"), ("sehuatang", "LTX模型")])
+
+        arts = client.list_ltx_articles(page_size=1)
+        self.assertTrue({"ABF-408", "SONE-804", "MIDA-999", "SSIS-555", "IPZZ-777"}.issubset(set(arts.keys())))
+
+        dl = client.list_ltx_downloaded_numbers()
+        self.assertEqual(dl, {"SNOS-237", "SSIS-555"})
+
+        hits = client.search_ltx_by_number("ABF-408")
+        self.assertEqual([h["tid"] for h in hits], [12])
+
+        # 3) Fallback when /api/v1/articles/categories fails
+        def failing_cats(method, path, body=None, params=None, retry_auth=True):
+            if path == "/api/v1/articles/categories":
+                raise RuntimeError("501 not implemented")
+            return {"code": 0, "data": {"total": 0, "hasMore": False, "items": []}}
+
+        client._request_json = failing_cats
+        fb_w, fb_s = client.discover_ltx_sources()
+        self.assertEqual(fb_w, ["ltx", "ltxjav"])
+        self.assertEqual(fb_s, [])
+
 
 if __name__ == "__main__":
     unittest.main()
