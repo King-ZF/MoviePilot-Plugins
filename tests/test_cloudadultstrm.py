@@ -2193,6 +2193,79 @@ class TestPluginV217Dashboard(unittest.TestCase):
             r_act = deleter_no_handoff.handle_delete_event("/115media/JP/ACT/ACT-001 Actor 2025/ACT-001.strm", async_run=False)
             self.assertEqual(r_act["status"], "SKIP_WASH_ACTIVE")
 
+    def test_v2114_ltx_dashboard_separates_candidates_and_no_80_truncation(self):
+        from cloudadultstrm.ltx_upgrader import LtxUpgradeStore
+
+        def _collect_texts(node):
+            out = []
+            if isinstance(node, dict):
+                if node.get("text"):
+                    out.append(str(node["text"]))
+                for child in node.get("content") or []:
+                    out.extend(_collect_texts(child))
+            elif isinstance(node, list):
+                for item in node:
+                    out.extend(_collect_texts(item))
+            return out
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = CloudAdultStrm()
+            plugin.init_plugin({"enabled": True, "delete_dry_run": False})
+            store = LtxUpgradeStore(Path(tmp) / "ltx.db")
+            # 95 COMPLETED on 2026-12-21
+            for i in range(1, 96):
+                store.upsert(
+                    code=f"AAA-{i:03d}", zone_name="JP:JP", reason="censored",
+                    status="COMPLETED", old_library_path=f"/tmp/AAA-{i:03d}.strm",
+                    completed_at=f"2026-12-21 18:{i % 60:02d}:00", detail="新版已入库",
+                )
+            # 3 COMPLETED on 2026-12-18
+            for i in range(1, 4):
+                store.upsert(
+                    code=f"BBB-{i:03d}", zone_name="JP:JP", reason="old_crack",
+                    status="COMPLETED", old_library_path=f"/tmp/BBB-{i:03d}.strm",
+                    completed_at=f"2026-12-18 15:{i:02d}:00", detail="老破解已替换",
+                )
+            # 109 CANDIDATE rows (no completed_at / submitted_at)
+            for i in range(1, 110):
+                store.upsert(
+                    code=f"CCC-{i:03d}", zone_name="JP:JP", reason="censored",
+                    status="CANDIDATE", old_library_path=f"/tmp/CCC-{i:03d}.strm",
+                    detail="待推送",
+                )
+            plugin._ltx_store = store
+            plugin.get_data = lambda k: {"time": "2026-12-21 18:06:00", "dry_run": False} if k == "last_ltx_summary" else None
+
+            page = plugin.get_page()
+            panels = page[0]["content"][0]["content"][0]["content"]
+            self.assertEqual(len(panels), 1)
+            ltx_panel = panels[0]
+
+            outer_texts = _collect_texts(ltx_panel["content"][0])
+            self.assertIn("LTX 破解洗版", outer_texts)
+            self.assertIn("已完成 98", outer_texts)
+            self.assertIn("待推 109", outer_texts)
+
+            inner_panels = ltx_panel["content"][1]["content"][0]["content"]
+            headers = [_collect_texts(p["content"][0])[0] for p in inner_panels]
+            self.assertEqual(headers, ["待推队列", "2026-12-21", "2026-12-18"])
+
+            cand_title_texts = _collect_texts(inner_panels[0]["content"][0])
+            self.assertIn("待推 109", cand_title_texts)
+
+            day21_title_texts = _collect_texts(inner_panels[1]["content"][0])
+            self.assertIn("已完成 95", day21_title_texts)
+            self.assertFalse(any("待推" in t for t in day21_title_texts))
+
+            day18_title_texts = _collect_texts(inner_panels[2]["content"][0])
+            self.assertIn("已完成 3", day18_title_texts)
+
+            # Should NOT show "仅展示最近..." footer since only 2 real day groups <= MAX_DAILY_GROUPS
+            panel_body_texts = [
+                c.get("text", "") for c in ltx_panel["content"][1]["content"] if isinstance(c, dict)
+            ]
+            self.assertFalse(any("仅展示最近" in t for t in panel_body_texts))
+
 
 if __name__ == "__main__":
     unittest.main()

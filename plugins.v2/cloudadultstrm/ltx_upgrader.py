@@ -332,6 +332,14 @@ class LtxUpgradeStore:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def list_non_candidate(self, limit: int = 2000) -> List[dict]:
+        with self._lock, self._connect() as con:
+            rows = con.execute(
+                "SELECT * FROM ltx_upgrades WHERE status != 'CANDIDATE' ORDER BY updated_at DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     def recent(self, limit: int = 30) -> List[dict]:
         with self._lock, self._connect() as con:
             rows = con.execute(

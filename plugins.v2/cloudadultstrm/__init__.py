@@ -56,6 +56,8 @@ from .webdav import WebDAVClient
 
 MAX_AUDIT_ITEMS = 80
 MAX_DAILY_GROUPS = 14
+MAX_LTX_HISTORY_ROWS = 2000
+MAX_LTX_CANDIDATE_ROWS = 200
 NOTIFY_DIVIDER = "━━━━━━━━━━━━━━"
 
 
@@ -65,7 +67,7 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端清洗转移、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
     plugin_icon = "https://raw.githubusercontent.com/ZACKLZ/MoviePilot-Plugins/main/icons/CloudAdultStrm.png?v=2"
-    plugin_version = "2.1.13"
+    plugin_version = "2.1.14"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -2312,6 +2314,7 @@ class CloudAdultStrm(_PluginBase):
         day_entries: List[Tuple[str, List[dict], Tuple[str, str], List[dict]]],
         empty_text: str,
         total_days: int = 0,
+        shown_days: Optional[int] = None,
     ) -> dict:
         """Build a two-level collapsible panel: category summary -> per-day expandable tables."""
         title_items: List[dict] = [
@@ -2400,12 +2403,13 @@ class CloudAdultStrm(_PluginBase):
                     "content": day_panels,
                 }
             ]
-            if total_days > len(day_entries):
+            actual_shown_days = len(day_entries) if shown_days is None else shown_days
+            if total_days > actual_shown_days:
                 panel_body.append(
                     {
                         "component": "div",
                         "props": {"class": "text-caption text-medium-emphasis mt-2"},
-                        "text": f"仅展示最近 {len(day_entries)} 天，共 {total_days} 天记录。",
+                        "text": f"仅展示最近 {actual_shown_days} 天，共 {total_days} 天记录。",
                     }
                 )
         else:
@@ -2439,9 +2443,28 @@ class CloudAdultStrm(_PluginBase):
         org_audit = self.get_data("organize_audit") or []
         last_org = self.get_data("last_organize_summary") or {}
         last_ltx = self.get_data("last_ltx_summary") or {}
-        ltx_rows_data = self._ltx_store.recent(MAX_AUDIT_ITEMS) if self._ltx_store else []
-        ltx_counts = self._ltx_store.summary_counts() if self._ltx_store else {}
-        by_cloud_actors, by_code_actors = self._build_actor_lookup(del_audit, ltx_rows_data)
+        if self._ltx_store:
+            if hasattr(self._ltx_store, "list_non_candidate"):
+                ltx_history_rows = self._ltx_store.list_non_candidate(MAX_LTX_HISTORY_ROWS)
+            else:
+                ltx_history_rows = [
+                    r for r in self._ltx_store.recent(MAX_LTX_HISTORY_ROWS) if r.get("status") != "CANDIDATE"
+                ]
+            if hasattr(self._ltx_store, "list_by_status"):
+                ltx_candidate_rows = sorted(
+                    self._ltx_store.list_by_status("CANDIDATE"),
+                    key=lambda r: str(r.get("code") or "").upper(),
+                )
+            else:
+                ltx_candidate_rows = []
+            ltx_counts = self._ltx_store.summary_counts()
+        else:
+            ltx_history_rows = []
+            ltx_candidate_rows = []
+            ltx_counts = {}
+        by_cloud_actors, by_code_actors = self._build_actor_lookup(
+            del_audit, ltx_history_rows + ltx_candidate_rows[:MAX_LTX_CANDIDATE_ROWS]
+        )
         actor_disk_cache: Dict[Tuple[str, str], str] = {}
 
         sections: List[dict] = []
@@ -2710,13 +2733,58 @@ class CloudAdultStrm(_PluginBase):
             "FAILED": ("推送失败", "error"),
             "SKIPPED": ("已跳过", "default"),
         }
-        if last_ltx or ltx_rows_data:
+        if last_ltx or ltx_history_rows or ltx_candidate_rows:
             ltx_chips = self._build_ltx_stat_chips(
                 ltx_counts,
                 dry_run=bool(last_ltx.get("dry_run", False)) if last_ltx else False,
             )
-            ltx_day_groups = self._group_records_by_day(ltx_rows_data, self._ltx_record_time)
+
+            def _render_ltx_row(rec: dict) -> dict:
+                st_label, st_color = ltx_status_map.get(rec.get("status", ""), (rec.get("status", ""), "default"))
+                reason_cn = "有码未破解" if rec.get("reason") == "censored" else "老破解版"
+                actor_text = self._resolve_actor_label(
+                    library_path=str(rec.get("old_library_path") or ""),
+                    cloud_path=str(rec.get("old_cloud_path") or ""),
+                    code=str(rec.get("code") or ""),
+                    zone=str(rec.get("zone_name") or ""),
+                    by_cloud=by_cloud_actors,
+                    by_code=by_code_actors,
+                    disk_cache=actor_disk_cache,
+                )
+                return {
+                    "component": "tr",
+                    "content": [
+                        self._build_time_td(self._ltx_record_time(rec)),
+                        {"component": "td", "props": {"class": "text-no-wrap font-weight-medium"}, "text": rec.get("code", "")},
+                        {"component": "td", "props": {"class": "text-no-wrap text-body-2"}, "text": actor_text},
+                        self._status_chip_td(st_label, st_color),
+                        self._build_main_note_cell(reason_cn, sub_note=str(rec.get("detail") or "")),
+                    ],
+                }
+
             ltx_day_entries: List[Tuple[str, List[dict], Tuple[str, str], List[dict]]] = []
+            if ltx_candidate_rows:
+                cand_chips = self._build_ltx_stat_chips({"CANDIDATE": len(ltx_candidate_rows)}, dry_run=False)
+                cand_preview = self._format_day_code_preview(
+                    [str(r.get("code") or "").strip() for r in ltx_candidate_rows if r.get("code")]
+                )
+                cand_rows = [_render_ltx_row(rec) for rec in ltx_candidate_rows[:MAX_LTX_CANDIDATE_ROWS]]
+                if len(ltx_candidate_rows) > MAX_LTX_CANDIDATE_ROWS:
+                    cand_rows.append(
+                        {
+                            "component": "tr",
+                            "content": [
+                                {
+                                    "component": "td",
+                                    "props": {"colspan": 5, "class": "text-caption text-medium-emphasis"},
+                                    "text": f"仅展示前 {MAX_LTX_CANDIDATE_ROWS} 部，共 {len(ltx_candidate_rows)} 部待推。",
+                                }
+                            ],
+                        }
+                    )
+                ltx_day_entries.append(("待推队列", cand_chips, cand_preview, cand_rows))
+
+            ltx_day_groups = self._group_records_by_day(ltx_history_rows, self._ltx_record_time)
             for day_str, recs in ltx_day_groups[:MAX_DAILY_GROUPS]:
                 day_counts: Dict[str, int] = {}
                 for r in recs:
@@ -2726,35 +2794,12 @@ class CloudAdultStrm(_PluginBase):
                 ltx_preview = self._format_day_code_preview(
                     [str(r.get("code") or "").strip() for r in recs if r.get("code")]
                 )
-                day_rows = []
-                for rec in recs:
-                    st_label, st_color = ltx_status_map.get(rec.get("status", ""), (rec.get("status", ""), "default"))
-                    reason_cn = "有码未破解" if rec.get("reason") == "censored" else "老破解版"
-                    actor_text = self._resolve_actor_label(
-                        library_path=str(rec.get("old_library_path") or ""),
-                        cloud_path=str(rec.get("old_cloud_path") or ""),
-                        code=str(rec.get("code") or ""),
-                        zone=str(rec.get("zone_name") or ""),
-                        by_cloud=by_cloud_actors,
-                        by_code=by_code_actors,
-                        disk_cache=actor_disk_cache,
-                    )
-                    day_rows.append(
-                        {
-                            "component": "tr",
-                            "content": [
-                                self._build_time_td(self._ltx_record_time(rec)),
-                                {"component": "td", "props": {"class": "text-no-wrap font-weight-medium"}, "text": rec.get("code", "")},
-                                {"component": "td", "props": {"class": "text-no-wrap text-body-2"}, "text": actor_text},
-                                self._status_chip_td(st_label, st_color),
-                                self._build_main_note_cell(reason_cn, sub_note=str(rec.get("detail") or "")),
-                            ],
-                        }
-                    )
+                day_rows = [_render_ltx_row(rec) for rec in recs]
                 ltx_day_entries.append((day_str, day_chips, ltx_preview, day_rows))
 
+            fallback_row = ltx_history_rows[0] if ltx_history_rows else (ltx_candidate_rows[0] if ltx_candidate_rows else None)
             ltx_latest = self._short_time(
-                last_ltx.get("time") or (self._ltx_record_time(ltx_rows_data[0]) if ltx_rows_data else "")
+                last_ltx.get("time") or (self._ltx_record_time(fallback_row) if fallback_row else "")
             )
             history_panels.append(
                 self._build_daily_history_panel(
@@ -2765,6 +2810,7 @@ class CloudAdultStrm(_PluginBase):
                     day_entries=ltx_day_entries,
                     empty_text="暂无 LTX 洗版队列记录",
                     total_days=len(ltx_day_groups),
+                    shown_days=min(len(ltx_day_groups), MAX_DAILY_GROUPS),
                 )
             )
 
