@@ -55,13 +55,14 @@
     "name": "CloudDrive2通知管家",
     "description": "CloudDrive2 全能通知与健康监控插件：Webhook 文件/挂载实时通知、路径黑白名单与智能降噪（临时噪声过滤、重复文件假改名抑制、先增后删抵消）、双阈值防抖汇总、零依赖 gRPC-Web 一键同步 webhook.toml 及挂载/上传/备份/连通性主动巡检。",
     "labels": "CloudDrive2,Webhook,gRPC-Web,通知,健康巡检,防抖汇总",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "icon": "https://raw.githubusercontent.com/ZACKLZ/MoviePilot-Plugins/main/icons/CloudDrive2Notify.png",
     "author": "ZACKLZ",
     "level": 1,
     "v2": true,
     "v3": true,
     "history": {
+      "v1.0.1": "重构通知排版与修复备份历史旧错僵尸告警：新增报错消息提纯（自动剥离 Rust CloudApiError 结构体与账号 ID，仅保留服务名/错误码/原因）；同类上传失败自动按原因合并并去重路径（不再重复打印两遍长路径或暴露英文前缀）；文件变动通知去掉重复汇总与同动作标签；引入 backup_error_watermarks 水位线，避免 CD2 遗留的旧备份错误随冷却周期反复误报，并平滑清理旧版僵尸指纹。",
       "v1.0.0": "首发全功能版本：接收 CloudDrive2 文件（6 类细分动作）与挂载 Webhook 回调；支持前缀/glob/正则黑白名单、默认瞬态噪声屏蔽、重复文件 A↔A(1) 成对假改名抑制及先增后删抵消；内置双阈值防抖聚合器（静默等待+最大等待+条数上限）与独立告警渠道/双轨富文本排版；内置零依赖纯 Python gRPC-Web 客户端，支持一键下发回读校验 webhook.toml 及连通性/挂载点/上传失败/备份异常 4 项主动健康巡检。"
     }
   }

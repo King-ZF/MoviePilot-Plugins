@@ -113,6 +113,104 @@ def _format_action_counts(counts: Counter) -> str:
     return " · ".join(parts) if parts else "无变动"
 
 
+def _short_rel_path(path: str, base_prefix: str = "") -> str:
+    if not path:
+        return ""
+    if base_prefix and base_prefix != "/" and path.startswith(base_prefix + "/"):
+        return path[len(base_prefix) + 1 :]
+    return path
+
+
+_HEALTH_KIND_LABELS: Dict[str, str] = {
+    "connectivity": "服务离线",
+    "mount": "挂载掉线",
+    "upload": "上传失败",
+    "backup": "备份异常",
+}
+
+_SHORT_ACTION_LABELS: Dict[str, str] = {
+    "create": "新增",
+    "modify": "修改",
+    "delete": "删除",
+    "move": "移动",
+    "rename": "改名",
+    "move_rename": "移改",
+    "other": "变更",
+}
+
+
+def _format_health_alerts(
+    alerts: List[Dict[str, Any]],
+    checked_at: str,
+) -> Tuple[str, str, List[Tuple[Optional[str], Optional[str]]], List[str]]:
+    """Build concise, grouped, duplicate-free health alert text + rich blocks + full history lines."""
+    total = len(alerts)
+    title = f"【CloudDrive2 告警】发现 {total} 项异常"
+
+    lines: List[str] = [NOTIFY_DIVIDER]
+    blocks: List[Tuple[Optional[str], Optional[str]]] = []
+    history_details: List[str] = []
+
+    # Group upload alerts by identical reason to avoid repeating long reasons & paths
+    upload_groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    other_alerts: List[Dict[str, Any]] = []
+    for a in alerts:
+        kind = str(a.get("kind") or "health")
+        full_p = str(a.get("full_path") or a.get("target") or "")
+        reason = str(a.get("reason") or a.get("detail") or "未知异常").strip()
+        occ = str(a.get("occurred_at") or "").strip()
+        kind_label = _HEALTH_KIND_LABELS.get(kind, "巡检异常")
+        ts_suffix = f"（{occ}）" if occ else ""
+        history_details.append(f"{kind_label}：{full_p or a.get('title', '')}｜{reason}{ts_suffix}")
+
+        if kind == "upload":
+            upload_groups[reason].append(a)
+        else:
+            other_alerts.append(a)
+
+    for a in other_alerts:
+        kind = str(a.get("kind") or "health")
+        kind_label = _HEALTH_KIND_LABELS.get(kind, "巡检异常")
+        target = str(a.get("target") or a.get("full_path") or "").strip()
+        reason = str(a.get("reason") or a.get("detail") or "未知异常").strip()
+        occ = str(a.get("occurred_at") or "").strip()
+        ts_suffix = f"（{occ}）" if occ else ""
+        if target:
+            entry = f"{kind_label}：{target}｜{reason}{ts_suffix}"
+        else:
+            entry = f"{kind_label}：{reason}{ts_suffix}"
+        lines.append(f"• {entry}")
+        blocks.append((kind_label, f"{target}｜{reason}{ts_suffix}" if target else f"{reason}{ts_suffix}"))
+
+    for reason, items in upload_groups.items():
+        if len(items) == 1:
+            it = items[0]
+            target = str(it.get("target") or it.get("full_path") or "未知文件")
+            lines.append(f"• 上传失败：{target}｜{reason}")
+            blocks.append(("上传失败", f"{target}｜{reason}"))
+        else:
+            shown = items[:5]
+            omitted = len(items) - len(shown)
+            group_lines = [f"• 上传失败（{len(items)} 项）"]
+            block_lines = []
+            for it in shown:
+                target = str(it.get("target") or it.get("full_path") or "未知文件")
+                group_lines.append(f"  - {target}")
+                block_lines.append(f"• {target}")
+            if omitted > 0:
+                more = f"…其余 {omitted} 个文件（详见看板）"
+                group_lines.append(f"  - {more}")
+                block_lines.append(more)
+            group_lines.append(f"  原因：{reason}")
+            block_lines.append(f"原因：{reason}")
+            lines.extend(group_lines)
+            blocks.append((f"上传失败（{len(items)} 项）", "\n".join(block_lines)))
+
+    lines.append(NOTIFY_DIVIDER)
+    lines.append(f"时间：{checked_at}")
+    return title, "\n".join(lines), blocks, history_details
+
+
 class CloudDrive2Notify(_PluginBase):
     """CloudDrive2 通知管家：Webhook 降噪聚合 + 零依赖 gRPC-Web 同步与健康巡检。"""
 
@@ -124,7 +222,7 @@ class CloudDrive2Notify(_PluginBase):
         "支持独立定向渠道与双轨富文本排版。"
     )
     plugin_icon = "https://raw.githubusercontent.com/ZACKLZ/MoviePilot-Plugins/main/icons/CloudDrive2Notify.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.0.1"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "clouddrive2notify_"
@@ -571,48 +669,59 @@ class CloudDrive2Notify(_PluginBase):
 
         common_dir = _common_parent_dir(kept_events)
         full_details = [ev.format_detail() for ev in kept_events]
-        short_details = [ev.format_detail(common_dir) for ev in kept_events]
+
+        uniform_files = len(counts) == 1 and all(not ev.is_dir for ev in kept_events)
+        compact_details: List[str] = []
+        for ev in kept_events:
+            src = _short_rel_path(ev.source_path, common_dir)
+            dst = _short_rel_path(ev.dest_path, common_dir)
+            if ev.action in ("move", "rename", "move_rename") and src and dst:
+                body = f"{src} → {dst}"
+            else:
+                body = dst or src or "未知路径"
+            if uniform_files:
+                compact_details.append(body)
+            else:
+                act_tag = _SHORT_ACTION_LABELS.get(ev.action, "变更")
+                dir_tag = "·目录" if ev.is_dir else ""
+                compact_details.append(f"[{act_tag}{dir_tag}] {body}")
 
         limit = self._detail_limit
-        shown = short_details if limit <= 0 else short_details[:limit]
-        omitted = max(0, len(short_details) - len(shown))
+        shown = compact_details if limit <= 0 else compact_details[:limit]
+        omitted = max(0, len(compact_details) - len(shown))
 
         lines: List[str] = [NOTIFY_DIVIDER]
         blocks: List[Tuple[Optional[str], Optional[str]]] = []
 
-        header_info = f"变动汇总：{summary}（共 {total} 项）"
-        lines.append(f"• {header_info}")
-        blocks.append(("变动汇总", f"{summary}（共 {total} 项）"))
-
         if self._show_file_name:
             if common_dir:
-                lines.append(f"• 所在目录：{common_dir}")
+                lines.append(f"目录：{common_dir}")
                 blocks.append(("所在目录", common_dir))
             for item in shown:
                 lines.append(f"• {item}")
             detail_block_lines = list(shown)
             if omitted > 0:
-                more_tip = f"其余 {omitted} 项已省略（可在插件看板查看完整明细）"
+                more_tip = f"…其余 {omitted} 项详见看板"
                 lines.append(f"• {more_tip}")
                 detail_block_lines.append(more_tip)
             blocks.append(("变更明细", "\n".join(detail_block_lines)))
         else:
-            lines.append("• 明细展示：已隐藏路径（可在插件看板查看完整记录）")
-            blocks.append(("明细展示", "已隐藏路径（可在插件看板查看完整记录）"))
+            lines.append("• 已隐藏路径明细（详见插件看板）")
+            blocks.append(("变更明细", "已隐藏路径明细（详见插件看板）"))
 
         sup_parts: List[str] = []
         if batch.suppressed_noise_count > 0:
-            sup_parts.append(f"过滤噪声 {batch.suppressed_noise_count}")
+            sup_parts.append(f"噪声 {batch.suppressed_noise_count}")
         if suppressed_dup > 0:
-            sup_parts.append(f"抑制重复改名 {suppressed_dup}")
+            sup_parts.append(f"假改名 {suppressed_dup}")
         if suppressed_transient > 0:
-            sup_parts.append(f"抵消瞬态增删 {suppressed_transient}")
+            sup_parts.append(f"瞬态 {suppressed_transient}")
         if batch.truncated_count > 0:
-            sup_parts.append(f"超限截断 {batch.truncated_count}")
+            sup_parts.append(f"截断 {batch.truncated_count}")
         if sup_parts:
-            sup_txt = " / ".join(sup_parts)
-            lines.append(f"• 降噪统计：{sup_txt}")
-            blocks.append(("降噪统计", sup_txt))
+            sup_txt = " · ".join(sup_parts)
+            lines.append(f"降噪：{sup_txt}")
+            blocks.append(("智能降噪", sup_txt))
 
         footer_ts = batch.last_event_time or current_timestamp()
         lines.append(NOTIFY_DIVIDER)
@@ -867,31 +976,26 @@ class CloudDrive2Notify(_PluginBase):
             self.save_data("monitor_state", report.updated_state)
 
             if report.new_alerts:
-                alert_lines = [f"[{a['kind']}] {a['title']} — {a['detail']}" for a in report.new_alerts]
-                title = f"【CloudDrive2 告警】巡检发现 {len(report.new_alerts)} 项异常"
-                text_lines = [
-                    NOTIFY_DIVIDER,
-                    *(f"• {line}" for line in alert_lines),
-                    NOTIFY_DIVIDER,
-                    f"时间：{report.checked_at}",
-                ]
-                blocks = [("异常明细", "\n".join(alert_lines))]
+                title, text, blocks, history_details = _format_health_alerts(
+                    report.new_alerts,
+                    report.checked_at,
+                )
                 self._append_history(
                     HistoryRecord.create(
                         category="health",
                         action_summary=f"异常 {len(report.new_alerts)} 项",
                         count=len(report.new_alerts),
                         title=title,
-                        details=alert_lines,
+                        details=history_details,
                         level="error",
                         timestamp=report.checked_at,
                     )
                 )
-                self._send_notify(title, "\n".join(text_lines), blocks=blocks, is_alert=True)
+                self._send_notify(title, text, blocks=blocks, is_alert=True)
 
             if report.recoveries:
-                rec_lines = [f"{r['title']}" for r in report.recoveries]
-                title = f"【CloudDrive2 恢复】{len(report.recoveries)} 项告警已恢复正常"
+                rec_lines = [str(r.get("title") or "").strip() for r in report.recoveries if r.get("title")]
+                title = f"【CloudDrive2 恢复】{len(rec_lines)} 项告警已恢复"
                 text_lines = [
                     NOTIFY_DIVIDER,
                     *(f"• {line}" for line in rec_lines),

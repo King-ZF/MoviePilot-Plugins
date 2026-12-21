@@ -1,9 +1,11 @@
 """Edge-triggered proactive health monitor for CloudDrive2 (via zero-dep gRPC-Web)."""
 from __future__ import annotations
 
+import posixpath
+import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .grpc_web import CD2GrpcWebClient
 from .models import (
@@ -13,6 +15,72 @@ from .models import (
     UploadFileData,
     current_timestamp,
 )
+
+# Historical backup errors older than this on initial baseline scan are recorded as watermark only
+INITIAL_BACKUP_ERROR_STALE_SECONDS = 3600
+
+# Matches Rust Debug CloudApiError struct:
+# CloudApiError(CloudApiError { api_name: "cloudopen", api_user: "999999", code: "770004", message: "..." })
+_CLOUD_API_STRUCT_RE = re.compile(
+    r'CloudApiError\s*\{\s*api_name:\s*"([^"]+)"[^}]*?\bcode:\s*"([^"]+)"[^}]*?\bmessage:\s*"([^"]+)"',
+    re.S,
+)
+# Matches upload error format:
+# api error Cloud cloudopen(999999) api error: code: 770004, message: ...
+_CLOUD_API_TEXT_RE = re.compile(
+    r'Cloud\s+([A-Za-z0-9_.-]+)\([^)]*\)\s*(?:api\s+error:?\s*)?code:\s*([^,\s]+)\s*,\s*message:\s*(.+)',
+    re.I,
+)
+_BACKUP_PREFIX_RE = re.compile(r'^backup_to:\s*(?:create\s+dest\s+path\s+"[^"]*"\s+failed:\s*)?', re.I)
+
+
+def humanize_cd2_error(raw: str, max_len: int = 80) -> str:
+    """Distill verbose CloudDrive2/Rust error strings into concise human-readable text without leaking IDs."""
+    text = re.sub(r"\s+", " ", str(raw or "")).strip()
+    if not text:
+        return "未知错误"
+
+    m_struct = _CLOUD_API_STRUCT_RE.search(text)
+    if m_struct:
+        api_name, code, msg = m_struct.group(1).strip(), m_struct.group(2).strip(), m_struct.group(3).strip()
+        clean = f"{api_name} ({code}) {msg}"
+    else:
+        m_text = _CLOUD_API_TEXT_RE.search(text)
+        if m_text:
+            api_name, code, msg = m_text.group(1).strip(), m_text.group(2).strip(), m_text.group(3).strip()
+            clean = f"{api_name} ({code}) {msg}"
+        else:
+            clean = _BACKUP_PREFIX_RE.sub("", text).strip()
+            clean = re.sub(r"^api\s+error\s+", "", clean, flags=re.I).strip()
+
+    if len(clean) > max_len:
+        return clean[: max_len - 1].rstrip() + "…"
+    return clean
+
+
+def short_display_name(path: str, max_len: int = 46) -> str:
+    """Return compact basename (keeping head + tail/ext when overly long) for readable mobile alerts."""
+    raw = str(path or "").strip().rstrip("/")
+    if not raw:
+        return "未知目标"
+    name = posixpath.basename(raw) or raw
+    if len(name) <= max_len:
+        return name
+    stem, ext = posixpath.splitext(name)
+    tail_budget = min(14, len(ext) + 8)
+    head_budget = max(12, max_len - tail_budget - 1)
+    if len(stem) > head_budget:
+        tail_part = name[-(max_len - head_budget - 1) :]
+        return f"{name[:head_budget]}…{tail_part}"
+    return name[: max_len - 1] + "…"
+
+
+def _short_occurred_time(timestamp_local: str) -> str:
+    text = str(timestamp_local or "").strip()
+    # "YYYY-MM-DD HH:MM:SS" -> "MM-DD HH:MM"
+    if len(text) >= 16 and text[4:5] == "-" and text[10:11] == " ":
+        return text[5:16]
+    return text
 
 
 @dataclass
@@ -93,9 +161,15 @@ class CD2HealthMonitor:
         prev = dict(prev_state or {})
         prev_active: Dict[str, Dict[str, Any]] = dict(prev.get("active_alerts") or {})
         prev_fail_streak = int(prev.get("connectivity_fail_streak") or 0)
+        backup_watermarks: Dict[str, int] = {
+            str(k): int(v)
+            for k, v in dict(prev.get("backup_error_watermarks") or {}).items()
+            if str(k) and isinstance(v, (int, float))
+        }
 
         report = HealthCheckReport(checked_at=current_timestamp())
         current_issues: Dict[str, Dict[str, Any]] = {}
+        one_shot_alerts: List[Dict[str, Any]] = []
 
         # 1. Connectivity check
         if self._cfg.check_connectivity or self._cfg.check_mounts or self._cfg.check_uploads or self._cfg.check_backups:
@@ -105,14 +179,18 @@ class CD2HealthMonitor:
                 fail_streak = 0
             except Exception as exc:
                 report.online = False
-                report.error_message = str(exc)
+                report.error_message = humanize_cd2_error(str(exc))
                 fail_streak = prev_fail_streak + 1
                 if self._cfg.check_connectivity and fail_streak >= fail_threshold:
                     current_issues["connectivity"] = {
                         "fingerprint": "connectivity",
                         "kind": "connectivity",
-                        "title": "CD2 服务连接异常",
-                        "detail": f"连续 {fail_streak} 次探测失败：{report.error_message}",
+                        "target": f"连续 {fail_streak} 次探测失败",
+                        "full_path": "",
+                        "reason": report.error_message,
+                        "occurred_at": "",
+                        "title": "服务离线",
+                        "detail": report.error_message,
                         "level": "error",
                         "notify_recovery": True,
                     }
@@ -125,9 +203,8 @@ class CD2HealthMonitor:
                 current_issues=current_issues,
                 now=now,
                 cooldown_secs=cooldown_secs,
-                keep_prefixes=("mount:", "upload:", "backup:") if fail_streak < fail_threshold else (),
+                keep_prefixes=("mount:", "upload:", "backup:", "backup_state:") if fail_streak < fail_threshold else (),
             )
-            # Keep non-connectivity alert history intact while CD2 is unreachable so recovery isn't falsely fired
             if fail_streak >= fail_threshold:
                 for k, v in prev_active.items():
                     if k != "connectivity" and k not in next_active:
@@ -138,6 +215,7 @@ class CD2HealthMonitor:
             report.updated_state = {
                 "connectivity_fail_streak": fail_streak,
                 "active_alerts": next_active,
+                "backup_error_watermarks": backup_watermarks,
                 "last_summary": report.summary_dict(),
             }
             return report
@@ -153,27 +231,36 @@ class CD2HealthMonitor:
                     elif mp.auto_mount:
                         report.mount_offline.append(mp)
                         fp = f"mount:{mp.mount_point}"
-                        reason = f"（{mp.fail_reason}）" if mp.fail_reason else ""
+                        reason = humanize_cd2_error(mp.fail_reason) if mp.fail_reason else "未挂载"
                         current_issues[fp] = {
                             "fingerprint": fp,
                             "kind": "mount",
-                            "title": f"挂载点掉线：{mp.mount_point}",
-                            "detail": f"{mp.mount_point} 未挂载{reason}，源目录：{mp.source_dir or '-'}",
+                            "target": mp.mount_point,
+                            "full_path": mp.mount_point,
+                            "reason": reason,
+                            "occurred_at": "",
+                            "title": f"挂载掉线：{mp.mount_point}",
+                            "detail": reason,
                             "level": "error",
                             "notify_recovery": True,
                         }
             except Exception as exc:
                 fp = "mount:_probe_error"
+                reason = humanize_cd2_error(str(exc))
                 current_issues[fp] = {
                     "fingerprint": fp,
                     "kind": "mount",
+                    "target": "挂载点探测",
+                    "full_path": "",
+                    "reason": reason,
+                    "occurred_at": "",
                     "title": "挂载点探测失败",
-                    "detail": str(exc),
+                    "detail": reason,
                     "level": "warning",
                     "notify_recovery": False,
                 }
 
-        # 3. Upload errors check (paginated from pageNumber=0, no getAll=true)
+        # 3. Upload errors check (paginated from pageNumber=0, never getAll=true)
         if self._cfg.check_uploads:
             try:
                 err_items: List[UploadFileData] = []
@@ -194,53 +281,95 @@ class CD2HealthMonitor:
                 report.upload_errors = err_items
                 report.upload_error_count = len(err_items)
                 for item in err_items:
-                    fp = f"upload:{item.key or item.dest_path}"
-                    msg = item.error_message or item.status or "上传失败"
+                    full_path = item.dest_path or item.key
+                    target = short_display_name(full_path)
+                    reason = humanize_cd2_error(item.error_message or item.status or "上传失败")
+                    fp = f"upload:{item.key or full_path}"
                     current_issues[fp] = {
                         "fingerprint": fp,
                         "kind": "upload",
-                        "title": f"上传失败：{item.dest_path or item.key}",
-                        "detail": f"{item.dest_path or item.key} | {msg}",
+                        "target": target,
+                        "full_path": full_path,
+                        "reason": reason,
+                        "occurred_at": "",
+                        "title": f"上传失败：{target}",
+                        "detail": reason,
                         "level": "error",
                         "notify_recovery": False,
                     }
             except Exception as exc:
                 fp = "upload:_probe_error"
+                reason = humanize_cd2_error(str(exc))
                 current_issues[fp] = {
                     "fingerprint": fp,
                     "kind": "upload",
+                    "target": "上传队列探测",
+                    "full_path": "",
+                    "reason": reason,
+                    "occurred_at": "",
                     "title": "上传列表探测失败",
-                    "detail": str(exc),
+                    "detail": reason,
                     "level": "warning",
                     "notify_recovery": False,
                 }
 
-        # 4. Backup tasks check
+        # 4. Backup tasks check (active Error/WatcherError + watermarked new TaskErrors)
         if self._cfg.check_backups:
             try:
                 backups = self._client.backup_get_all()
                 report.backup_total = len(backups)
                 for task in backups:
-                    issue = _inspect_backup_task(task)
-                    if issue is not None:
-                        report.backup_issues.append(issue)
-                        fp = issue["fingerprint"]
+                    prev_wm = backup_watermarks.get(task.source_path, 0)
+                    state_issue, event_issue, new_wm = _inspect_backup_task(task, prev_wm, now)
+                    if new_wm > prev_wm:
+                        backup_watermarks[task.source_path] = new_wm
+                    if state_issue is not None:
+                        report.backup_issues.append(state_issue)
+                        fp = state_issue["fingerprint"]
                         current_issues[fp] = {
                             "fingerprint": fp,
                             "kind": "backup",
-                            "title": f"备份异常：{task.source_path}",
-                            "detail": issue["detail"],
+                            "target": state_issue["target"],
+                            "full_path": task.source_path,
+                            "reason": state_issue["reason"],
+                            "occurred_at": state_issue["occurred_at"],
+                            "title": f"备份异常：{state_issue['target']}",
+                            "detail": state_issue["reason"],
                             "level": "error",
                             "notify_recovery": True,
                         }
+                    elif event_issue is not None:
+                        # Newly occurred error on an otherwise Idle/Watching task:
+                        # notify once and advance watermark (never hold in active_alerts to avoid zombie loops)
+                        report.backup_issues.append(event_issue)
+                        one_shot_alerts.append(
+                            {
+                                "fingerprint": event_issue["fingerprint"],
+                                "kind": "backup",
+                                "target": event_issue["target"],
+                                "full_path": task.source_path,
+                                "reason": event_issue["reason"],
+                                "occurred_at": event_issue["occurred_at"],
+                                "title": f"备份异常：{event_issue['target']}",
+                                "detail": event_issue["reason"],
+                                "level": "error",
+                                "notify_recovery": False,
+                                "is_repeat": False,
+                            }
+                        )
                 report.backup_error_count = len(report.backup_issues)
             except Exception as exc:
                 fp = "backup:_probe_error"
+                reason = humanize_cd2_error(str(exc))
                 current_issues[fp] = {
                     "fingerprint": fp,
                     "kind": "backup",
+                    "target": "备份任务探测",
+                    "full_path": "",
+                    "reason": reason,
+                    "occurred_at": "",
                     "title": "备份任务探测失败",
-                    "detail": str(exc),
+                    "detail": reason,
                     "level": "warning",
                     "notify_recovery": False,
                 }
@@ -251,11 +380,18 @@ class CD2HealthMonitor:
             now=now,
             cooldown_secs=cooldown_secs,
         )
-        report.new_alerts = new_alerts
+        # Drop legacy zombie backup fingerprints from v1.0.0 without emitting misleading false recoveries
+        recoveries = [
+            r for r in recoveries
+            if not _is_legacy_idle_backup_fp(str(r.get("fingerprint") or ""))
+        ]
+
+        report.new_alerts = new_alerts + one_shot_alerts
         report.recoveries = recoveries
         report.updated_state = {
             "connectivity_fail_streak": fail_streak,
             "active_alerts": next_active,
+            "backup_error_watermarks": backup_watermarks,
             "last_summary": report.summary_dict(),
         }
         return report
@@ -282,6 +418,7 @@ class CD2HealthMonitor:
                 new_alerts.append(alert_item)
                 next_active[fp] = {
                     "kind": issue["kind"],
+                    "target": issue.get("target", ""),
                     "title": issue["title"],
                     "detail": issue["detail"],
                     "notify_recovery": bool(issue.get("notify_recovery", True)),
@@ -301,7 +438,8 @@ class CD2HealthMonitor:
                     {
                         "fingerprint": fp,
                         "kind": old_entry.get("kind", "health"),
-                        "title": f"已恢复：{old_entry.get('title', fp)}",
+                        "target": old_entry.get("target", ""),
+                        "title": f"{old_entry.get('title', fp)} 已恢复",
                         "detail": old_entry.get("detail", ""),
                     }
                 )
@@ -309,29 +447,81 @@ class CD2HealthMonitor:
         return next_active, new_alerts, recoveries
 
 
-def _inspect_backup_task(task: BackupStatusData) -> Optional[Dict[str, Any]]:
+def _is_legacy_idle_backup_fp(fp: str) -> bool:
+    """Detect v1.0.0 backup:<source_path>:<status>:<watcher_status>:<ts> entries where neither status was Error(2)."""
+    if not fp.startswith("backup:"):
+        return False
+    parts = fp.rsplit(":", 3)
+    if len(parts) != 4:
+        return False
+    _, st_s, wst_s, _ts = parts
+    return st_s != "2" and wst_s != "2"
+
+
+def _inspect_backup_task(
+    task: BackupStatusData,
+    prev_watermark: int,
+    now_ts: float,
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], int]:
+    """Inspect a backup task.
+
+    Returns `(active_state_issue, one_shot_new_error_issue, new_watermark)`.
+    """
     if not task.is_enabled:
-        return None
-    reasons: List[str] = []
-    latest_err_ts = 0
+        return None, None, prev_watermark
+
+    target = short_display_name(task.source_path, max_len=36)
+    latest_err = max(task.errors, key=lambda e: int(e.timestamp_utc or 0)) if task.errors else None
+    latest_ts = int(latest_err.timestamp_utc or 0) if latest_err else 0
+    new_wm = max(prev_watermark, latest_ts)
+    occurred_at = _short_occurred_time(latest_err.timestamp_local) if latest_err else ""
+
+    # Case 1: Active task/watcher error state
+    state_reasons: List[str] = []
     if task.status == 2:
-        reasons.append(f"任务状态 Error（{task.status_message or '无详情'}）")
+        state_reasons.append(humanize_cd2_error(task.status_message) if task.status_message else "任务状态异常")
     if task.watcher_status == 2:
-        reasons.append(f"实时监听 WatcherError（{task.watcher_status_message or '无详情'}）")
-    if task.errors:
-        latest = max(task.errors, key=lambda e: int(e.timestamp_utc or 0))
-        latest_err_ts = int(latest.timestamp_utc or 0)
-        if latest.message:
-            ts_part = f" [{latest.timestamp_local}]" if latest.timestamp_local else ""
-            reasons.append(f"错误：{latest.message}{ts_part}")
-    if not reasons:
-        return None
-    fp = f"backup:{task.source_path}:{task.status}:{task.watcher_status}:{latest_err_ts}"
-    return {
-        "fingerprint": fp,
-        "source_path": task.source_path,
-        "status": task.status_name,
-        "watcher_status": task.watcher_status_name,
-        "error_count": len(task.errors),
-        "detail": "；".join(reasons),
-    }
+        state_reasons.append(
+            f"监听异常：{humanize_cd2_error(task.watcher_status_message)}"
+            if task.watcher_status_message
+            else "实时监听异常"
+        )
+    if state_reasons:
+        if latest_err and latest_err.message:
+            err_clean = humanize_cd2_error(latest_err.message)
+            if err_clean not in "；".join(state_reasons):
+                state_reasons.append(err_clean)
+        reason_str = "；".join(state_reasons)
+        issue = {
+            "fingerprint": f"backup_state:{task.source_path}",
+            "source_path": task.source_path,
+            "target": target,
+            "status": task.status_name,
+            "watcher_status": task.watcher_status_name,
+            "error_count": len(task.errors),
+            "reason": reason_str,
+            "occurred_at": occurred_at,
+            "detail": reason_str,
+        }
+        return issue, None, new_wm
+
+    # Case 2: Task itself is healthy (Idle/Watching/Scanned/Finished) -> check only NEW errors
+    if latest_err and latest_err.message and latest_ts > prev_watermark:
+        # On first initialization (prev_watermark == 0), skip stale historical errors (>1h old)
+        if prev_watermark == 0 and (now_ts - latest_ts) > INITIAL_BACKUP_ERROR_STALE_SECONDS:
+            return None, None, new_wm
+        reason_str = humanize_cd2_error(latest_err.message)
+        issue = {
+            "fingerprint": f"backup_event:{task.source_path}:{latest_ts}",
+            "source_path": task.source_path,
+            "target": target,
+            "status": task.status_name,
+            "watcher_status": task.watcher_status_name,
+            "error_count": len(task.errors),
+            "reason": reason_str,
+            "occurred_at": occurred_at,
+            "detail": reason_str,
+        }
+        return None, issue, new_wm
+
+    return None, None, new_wm

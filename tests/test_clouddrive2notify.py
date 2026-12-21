@@ -198,7 +198,7 @@ PLUGINS_DIR = REPO_ROOT / "plugins.v2"
 if str(PLUGINS_DIR) not in sys.path:
     sys.path.insert(0, str(PLUGINS_DIR))
 
-from clouddrive2notify import CloudDrive2Notify  # noqa: E402
+from clouddrive2notify import CloudDrive2Notify, _format_health_alerts  # noqa: E402
 from clouddrive2notify.aggregator import FileEventAggregator  # noqa: E402
 from clouddrive2notify.filter_engine import (  # noqa: E402
     FilterConfig,
@@ -228,7 +228,12 @@ from clouddrive2notify.models import (  # noqa: E402
     normalize_file_item,
     normalize_mount_item,
 )
-from clouddrive2notify.monitor import CD2HealthMonitor, MonitorConfig  # noqa: E402
+from clouddrive2notify.monitor import (  # noqa: E402
+    CD2HealthMonitor,
+    MonitorConfig,
+    humanize_cd2_error,
+    short_display_name,
+)
 
 
 def _frame_response(payload: bytes, status: int = 0, message: str = "") -> bytes:
@@ -741,6 +746,131 @@ class TestPluginIntegration(unittest.TestCase):
         page = plugin.get_page()
         self.assertIsInstance(page, list)
         self.assertTrue(any(el.get("component") == "VExpansionPanels" for el in page))
+
+    def test_v101_error_humanizer_and_concise_formatting(self):
+        rust_err = (
+            'backup_to: create dest path "/cloudopen/media/Show/Season 1" failed: '
+            'CloudApiError(CloudApiError { api_name: "cloudopen", api_user: "999999", '
+            'code: "770004", message: "已达到当前访问上限，请稍后再试" })'
+        )
+        clean_rust = humanize_cd2_error(rust_err)
+        self.assertEqual(clean_rust, "cloudopen (770004) 已达到当前访问上限，请稍后再试")
+        self.assertNotIn("999999", clean_rust)
+        self.assertNotIn("CloudApiError", clean_rust)
+
+        text_err = "api error Cloud cloudopen(999999) api error: code: 770004, message: 已达到当前访问上限，请稍后再试"
+        clean_text = humanize_cd2_error(text_err)
+        self.assertEqual(clean_text, "cloudopen (770004) 已达到当前访问上限，请稍后再试")
+        self.assertNotIn("999999", clean_text)
+
+        short = short_display_name("/cloudopen/media/Show/VeryLongSeriesName - S01E09 - 2160p.WEB-DL.H265.DDP5.1-GROUP.mkv", max_len=40)
+        self.assertLessEqual(len(short), 40)
+        self.assertTrue(short.endswith(".mkv"))
+        self.assertIn("…", short)
+
+        alerts = [
+            {
+                "kind": "upload",
+                "target": "Show - S01E09.mkv",
+                "full_path": "/cloudopen/media/Show/Show - S01E09.mkv",
+                "reason": clean_text,
+                "occurred_at": "",
+            },
+            {
+                "kind": "upload",
+                "target": "Show - S01E10.mkv",
+                "full_path": "/cloudopen/media/Show/Show - S01E10.mkv",
+                "reason": clean_text,
+                "occurred_at": "",
+            },
+            {
+                "kind": "backup",
+                "target": "Staging",
+                "full_path": "/local/Staging",
+                "reason": clean_rust,
+                "occurred_at": "12-18 19:50",
+            },
+        ]
+        title, text, blocks, hist_lines = _format_health_alerts(alerts, "2026-12-19 20:05:00")
+        self.assertEqual(title, "【CloudDrive2 告警】发现 3 项异常")
+        self.assertNotIn("[upload]", text)
+        self.assertNotIn("[backup]", text)
+        self.assertIn("上传失败（2 项）", text)
+        self.assertEqual(text.count("Show - S01E09.mkv"), 1)
+        self.assertEqual(text.count("770004"), 2)  # once for grouped uploads, once for backup
+        self.assertIn("12-18 19:50", text)
+        self.assertNotIn("*", text)
+        self.assertNotIn("#", text)
+        self.assertTrue(len(blocks) >= 2)
+        self.assertTrue(any("/cloudopen/media/Show/Show - S01E09.mkv" in h for h in hist_lines))
+
+    def test_v101_uniform_file_batch_drops_redundant_labels(self):
+        plugin, sent = self._make_plugin()
+        req = CD2FileNotifyRequest(
+            event_time="2026-12-19 20:10:00",
+            data=[
+                CD2FileChangeItem(action="create", is_dir=False, destination_file="/cloud/show/E01.mkv"),
+                CD2FileChangeItem(action="create", is_dir=False, destination_file="/cloud/show/E02.mkv"),
+            ],
+        )
+        plugin.file_notify(apikey="mp-system-token-test", request=req)
+        self.assertEqual(len(sent), 1)
+        body = sent[0]["text"]
+        self.assertNotIn("变动汇总：", body)
+        self.assertNotIn("[新增文件]", body)
+        self.assertIn("目录：/cloud/show", body)
+        self.assertIn("• E01.mkv", body)
+        self.assertIn("• E02.mkv", body)
+
+    def test_v101_backup_error_watermark_prevents_zombie_alerts(self):
+        mock = _MockCD2Server()
+        base_url = mock.start()
+        try:
+            client = CD2GrpcWebClient(base_url=base_url, api_token="test-agent-token")
+            mon = CD2HealthMonitor(
+                client,
+                MonitorConfig(check_connectivity=True, check_mounts=False, check_uploads=False, check_backups=True),
+            )
+            # Stale (>1h old) error on an otherwise Idle/Watching task -> baseline watermark only, zero alerts
+            mock.backups = [
+                {
+                    "source_path": "/local/staging",
+                    "is_enabled": True,
+                    "status": 0,
+                    "watcher_status": 1,
+                    "errors": [(1000, "old error")],
+                }
+            ]
+            r1 = mon.run(prev_state={}, now_ts=10000.0)
+            self.assertEqual(len(r1.new_alerts), 0)
+            self.assertEqual(r1.updated_state["backup_error_watermarks"]["/local/staging"], 1000)
+
+            # New error arrives -> triggers exactly once, then stays silent even past cooldown
+            mock.backups[0]["errors"].append((10100, "fresh error"))
+            r2 = mon.run(prev_state=r1.updated_state, now_ts=10200.0)
+            self.assertEqual(len(r2.new_alerts), 1)
+            self.assertEqual(r2.new_alerts[0]["reason"], "fresh error")
+            self.assertEqual(r2.updated_state["active_alerts"], {})
+
+            r3 = mon.run(prev_state=r2.updated_state, now_ts=20000.0)
+            self.assertEqual(len(r3.new_alerts), 0)
+            self.assertEqual(len(r3.recoveries), 0)
+
+            # Legacy v1.0.0 idle backup zombie fingerprint cleared silently without false recovery
+            legacy_state = dict(r3.updated_state)
+            legacy_state["active_alerts"] = {
+                "backup:/local/staging:0:1:1000": {
+                    "kind": "backup",
+                    "title": "备份异常：/local/staging",
+                    "notify_recovery": True,
+                    "last_alerted_at": 1000.0,
+                }
+            }
+            r4 = mon.run(prev_state=legacy_state, now_ts=21000.0)
+            self.assertEqual(r4.updated_state["active_alerts"], {})
+            self.assertEqual(len(r4.recoveries), 0)
+        finally:
+            mock.stop()
 
 
 if __name__ == "__main__":
