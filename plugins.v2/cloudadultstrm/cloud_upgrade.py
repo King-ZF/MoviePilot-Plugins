@@ -166,8 +166,39 @@ def internal_to_cd2_path(path: str, cd2_root_prefix: str = "/115open") -> str:
 
 
 def to_cd2_path(path: str, dav_root_prefix: str = "", cd2_root_prefix: str = "/115open") -> str:
-    """Convert a configured/WebDAV path into the CD2 native path used by AVdb save_path."""
+    """Convert a configured/WebDAV path into the full CD2 native path."""
     return internal_to_cd2_path(normalize_config_cloud_path(path, dav_root_prefix), cd2_root_prefix)
+
+
+def to_avdb_save_path(
+    dav_path: str,
+    dav_root_prefix: str = "",
+    cd2_root_prefix: str = "/115open",
+    cd2_token_root: str = "",
+) -> str:
+    """Build the AVdb CloudDrive2 save_path argument.
+
+    CloudDrive2 API tokens may be confined to a root_dir (CD2 API Token settings).
+    AVdb passes save_path to that token, and CD2 joins it under root_dir, so a full
+    /115open/... path would be duplicated (e.g. root/root/...). When the token root
+    is configured we strip it and pass a token-relative path; otherwise we keep the
+    full CD2 native path for backwards compatibility.
+    """
+    full = to_cd2_path(dav_path, dav_root_prefix, cd2_root_prefix)
+    token = str(cd2_token_root or "").strip()
+    if not token:
+        return full
+    token_norm = normalize_config_cloud_path(token, "")
+    if token_norm == "/":
+        return full
+    if full != token_norm and not full.startswith(token_norm + "/"):
+        raise CloudPathPolicyError(
+            f"云端临时目录不在 CD2 API Token 根目录内：{full}（Token 根目录：{token_norm}）"
+        )
+    rel = full[len(token_norm):].lstrip("/")
+    if not rel:
+        raise CloudPathPolicyError("云端临时目录不能等于 CD2 API Token 根目录")
+    return "/" + rel
 
 
 def is_within(path: str, root: str) -> bool:
@@ -961,6 +992,7 @@ class CloudUpgrader:
         exclude_dirs: Optional[Iterable[str]] = None,
         dav_root_prefix: str = "",
         cd2_root_prefix: str = "/115open",
+        cd2_token_root: str = "",
         rename_subtitles: bool = True,
         logger_fn: Optional[Callable[[str], None]] = None,
         should_stop_fn: Optional[Callable[[], bool]] = None,
@@ -990,6 +1022,7 @@ class CloudUpgrader:
         self.rename_subtitles = bool(rename_subtitles)
         self.dav_root_prefix = self._normalize_prefix(dav_root_prefix)
         self.cd2_root_prefix = self._normalize_prefix(cd2_root_prefix)
+        self.cd2_token_root = str(cd2_token_root or "").strip()
         self._log = logger_fn or (lambda msg: None)
         self._should_stop = should_stop_fn or (lambda: False)
         t_root = normalize_config_cloud_path(target_root, self.dav_root_prefix)
@@ -1016,8 +1049,26 @@ class CloudUpgrader:
         return "" if p == "/" else p
 
     def cd2_save_path(self, path: str) -> str:
-        """CD2 native path for AVdb save_path (never doubles /115open)."""
+        """CD2 native path (never doubles /115open)."""
         return internal_to_cd2_path(path, self.cd2_root_prefix)
+
+    def avdb_save_path(self, path: str) -> str:
+        """AVdb CloudDrive2 save_path, relative to the CD2 API token root when configured."""
+        full = self.cd2_save_path(path)
+        token = self.cd2_token_root
+        if not token:
+            return full
+        token_norm = normalize_config_cloud_path(token, "")
+        if token_norm == "/":
+            return full
+        if full != token_norm and not full.startswith(token_norm + "/"):
+            raise CloudPathPolicyError(
+                f"云端临时目录不在 CD2 API Token 根目录内：{full}（Token 根目录：{token_norm}）"
+            )
+        rel = full[len(token_norm):].lstrip("/")
+        if not rel:
+            raise CloudPathPolicyError("云端临时目录不能等于 CD2 API Token 根目录")
+        return "/" + rel
 
     @staticmethod
     def _parse_tokens(raw) -> List[str]:
@@ -1450,7 +1501,7 @@ class CloudUpgrader:
     def _submit_missing_candidates(self, report: CloudScanReport) -> int:
         submitted = 0
         pending_rows = self.store.list_tasks(statuses=(ST_PENDING,), limit=200)
-        save_path = self.cd2_save_path(self.temp_root)
+        save_path = self.avdb_save_path(self.temp_root)
         for row in pending_rows:
             if self._should_stop():
                 break

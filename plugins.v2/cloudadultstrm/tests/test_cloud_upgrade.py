@@ -647,6 +647,21 @@ class NewPathConversionTests(unittest.TestCase):
             "/115open/云下载/x",
         )
         self.assertEqual(cu.to_cd2_path("/云下载/x", "", ""), "/云下载/x")
+        # AVdb save_path must be relative to CD2 API token root_dir (avoids root/root duplication)
+        self.assertEqual(
+            cu.to_avdb_save_path(
+                "/云下载/电视剧/洗板/云端洗版临时目录", "/115open", "/115open",
+                "/115open/云下载/电视剧",
+            ),
+            "/洗板/云端洗版临时目录",
+        )
+        # No token root: preserve full CD2 native path (backwards compatible)
+        self.assertEqual(
+            cu.to_avdb_save_path("/云下载/云端洗版临时目录", "/115open", "/115open", ""),
+            "/115open/云下载/云端洗版临时目录",
+        )
+        with self.assertRaises(cu.CloudPathPolicyError):
+            cu.to_avdb_save_path("/其他目录/x", "", "/115open", "/115open/云下载/电视剧")
 
     def test_webdav_build_url_avoids_double_dav_or_root(self):
         dav = WebDAVClient("http://127.0.0.1:19798/dav")

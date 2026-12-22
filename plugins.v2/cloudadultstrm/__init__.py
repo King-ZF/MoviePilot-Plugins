@@ -87,7 +87,7 @@ class CloudAdultStrm(_PluginBase):
     plugin_name = "115成人STRM管家"
     plugin_desc = "无FUSE云端清洗转移、Emby/Jellyfin删片精准联动清115源文件、三端一致性巡检、AVdb LTX 破解洗版升级。"
     plugin_icon = "https://raw.githubusercontent.com/ZACKLZ/MoviePilot-Plugins/main/icons/CloudAdultStrm.png?v=2"
-    plugin_version = "2.3.0"
+    plugin_version = "2.3.1"
     plugin_author = "ZACKLZ"
     author_url = "https://github.com/ZACKLZ"
     plugin_config_prefix = "cloudadultstrm_"
@@ -176,6 +176,7 @@ class CloudAdultStrm(_PluginBase):
     _cu_exclude_dirs: str = ""
     _cu_dav_root_prefix: str = "/115open"
     _cu_cd2_root_prefix: str = "/115open"
+    _cu_cd2_token_root: str = ""
     _cu_rename_subtitles: bool = True
 
     # Helpers
@@ -284,6 +285,7 @@ class CloudAdultStrm(_PluginBase):
             self._cu_cd2_root_prefix = (config.get("cu_cd2_root_prefix") or "").strip()
         else:
             self._cu_cd2_root_prefix = "/115open"
+        self._cu_cd2_token_root = (config.get("cu_cd2_token_root") or "").strip()
         self._cu_rename_subtitles = bool(config.get("cu_rename_subtitles", True))
 
         # Initialize SQLite stores
@@ -1371,6 +1373,7 @@ class CloudAdultStrm(_PluginBase):
             exclude_dirs=[self._cu_exclude_dirs] if self._cu_exclude_dirs else [],
             dav_root_prefix=self._cu_dav_root_prefix,
             cd2_root_prefix=self._cu_cd2_root_prefix,
+            cd2_token_root=self._cu_cd2_token_root,
             rename_subtitles=self._cu_rename_subtitles,
             logger_fn=lambda msg: logger.info(f"[CloudAdultStrm] {msg}"),
             should_stop_fn=lambda: bool(stop_event and stop_event.is_set()),
@@ -2192,7 +2195,7 @@ class CloudAdultStrm(_PluginBase):
                                                             "type": "info",
                                                             "variant": "tonal",
                                                             "density": "compact",
-                                                            "text": "路径格式说明：目标 / 临时 / 备份目录均填写 CD2 WebDAV 相对路径。若 CD2 WebDAV 根已映射到 /115open，目录请填 /云下载/电视剧/分类目录（不要再加 /115open 或 /dav）；若填了完整 /115open/... 插件会自动去除重复前缀。提交 AVdb 下载时，插件会按「CD2 原生路径前缀」把 WebDAV 相对路径转换为 CD2 原生保存路径（如 /云下载/云端洗版临时目录 → /115open/云下载/云端洗版临时目录），不会重复拼接 /115open 或 /dav。若你的 CD2 WebDAV 根就是网盘根目录 /，请把两个前缀都留空。",
+                                                            "text": "路径格式说明：目标 / 临时 / 备份目录均填写 CD2 WebDAV 相对路径。若 CD2 WebDAV 根已映射到 /115open，目录请填 /云下载/电视剧/分类目录（不要再加 /115open 或 /dav）；若填了完整 /115open/... 插件会自动去除重复前缀。提交 AVdb 下载时，插件会按「CD2 原生路径前缀」把 WebDAV 相对路径转换为 CD2 原生保存路径（如 /云下载/云端洗版临时目录 → /115open/云下载/云端洗版临时目录），不会重复拼接 /115open 或 /dav。若你的 CD2 WebDAV 根就是网盘根目录 /，请把两个前缀都留空。若 CloudDrive2 的 AVDB API Token 设置了 root_dir（例如 /115open/云下载/电视剧），请把该 root_dir 填到「CD2 API Token 根目录」，插件会自动把 AVdb 保存路径转换为相对该根目录的路径（如 /洗板/云端洗版临时目录），避免 CD2 再拼接 root_dir 导致重复目录。",
                                                         },
                                                     }
                                                 ],
@@ -2222,9 +2225,10 @@ class CloudAdultStrm(_PluginBase):
                                         "component": "VRow",
                                         "props": {"class": "mt-1"},
                                         "content": [
-                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "cu_dav_root_prefix", "label": "CD2 WebDAV 根路径前缀（默认 /115open）", "placeholder": "/115open", "hint": "WebDAV 根映射到的网盘目录前缀；填 /115open/... 或 /云下载/... 都会自动归一为 WebDAV 相对路径，避免重复 /115open；WebDAV 根为 / 时留空", "persistent-hint": True}}]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VTextField", "props": {"model": "cu_cd2_root_prefix", "label": "CD2 原生路径前缀（AVdb save_path 用）", "placeholder": "/115open", "hint": "把 WebDAV 相对路径转换为 CD2 原生保存路径时补上的前缀；默认 /115open，不会重复拼接", "persistent-hint": True}}]},
-                                            {"component": "VCol", "props": {"cols": 12, "md": 4}, "content": [{"component": "VSwitch", "props": {"model": "cu_rename_subtitles", "label": "替换后安全重命名明确关联的外挂字幕"}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "cu_dav_root_prefix", "label": "CD2 WebDAV 根路径前缀（默认 /115open）", "placeholder": "/115open", "hint": "WebDAV 根映射到的网盘目录前缀；填 /115open/... 或 /云下载/... 都会自动归一为 WebDAV 相对路径，避免重复 /115open；WebDAV 根为 / 时留空", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "cu_cd2_root_prefix", "label": "CD2 原生路径前缀", "placeholder": "/115open", "hint": "把 WebDAV 相对路径转换为 CD2 原生保存路径时补上的前缀；默认 /115open，不会重复拼接", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VTextField", "props": {"model": "cu_cd2_token_root", "label": "CD2 API Token 根目录（可选）", "placeholder": "/115open/云下载/电视剧", "hint": "CloudDrive2 中 AVDB API Token 若设置了 root_dir，请填这里；插件会把 AVdb save_path 转为相对该根目录的路径，避免保存到重复嵌套目录；留空则直接使用完整 CD2 路径", "persistent-hint": True}}]},
+                                            {"component": "VCol", "props": {"cols": 12, "md": 3}, "content": [{"component": "VSwitch", "props": {"model": "cu_rename_subtitles", "label": "替换后安全重命名明确关联的外挂字幕"}}]},
                                         ],
                                     },
                                     {
@@ -2414,6 +2418,7 @@ class CloudAdultStrm(_PluginBase):
             "cu_exclude_dirs": "",
             "cu_dav_root_prefix": "/115open",
             "cu_cd2_root_prefix": "/115open",
+            "cu_cd2_token_root": "",
             "cu_rename_subtitles": True,
             "cu_restore_task_id": "",
             "run_organize_now": False,

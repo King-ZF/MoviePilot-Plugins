@@ -1,5 +1,13 @@
 # 个人二次开发日志（personal 分支）
 
+## v2.3.1 — 修复 AVdb/CD2 API Token root_dir 造成的保存路径重复嵌套（2026-12-22）
+
+- **问题**：CloudDrive2 中 AVDB API Token 设置了 `root_dir=/115open/云下载/电视剧`。AVdb 把 `save_path` 传给该 Token 时，CD2 会把 `save_path` 拼在 `root_dir` 之后，导致插件传入完整 `/115open/云下载/电视剧/洗板/云端洗版临时目录` 后实际落盘到 `/115open/云下载/电视剧/115open/云下载/电视剧/洗板/云端洗版临时目录`，候选扫描不到且目录层级重复。
+- **修复**：新增 `cu_cd2_token_root` 配置（界面「CD2 API Token 根目录（可选）」）与 `to_avdb_save_path()` / `CloudUpgrader.avdb_save_path()`；配置 Token `root_dir` 后，提交 AVdb 前自动把 CD2 原生保存路径转换为相对 Token 根目录的路径（例如 `/洗板/云端洗版临时目录`），并校验临时目录必须位于 Token 根目录内；留空时保持完整 CD2 原生路径旧行为。
+- **兼容**：原 `cu_dav_root_prefix` / `cu_cd2_root_prefix` 行为不变；旧配置升级自动补默认值（`cu_cd2_token_root=""`）。
+- **测试**：新增路径转换单元断言与插件集成测试（`test_plugin_avdb_submit_relative_to_cd2_token_root`）；完整插件测试 `84 tests OK (skipped=1)`。
+- **涉及文件**：`cloud_upgrade.py`、`__init__.py`、`README.md`、`tests/test_cloud_upgrade.py`、`tests/test_plugin_integration.py`、根仓库 `package.v2.json`。
+
 ## v2.3.0 — 直接 115 洗版场景完善（增量，未推送）
 
 日期：2026-12-21

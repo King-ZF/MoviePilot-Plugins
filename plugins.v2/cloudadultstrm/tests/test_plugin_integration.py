@@ -153,13 +153,15 @@ class PluginIntegrationTests(unittest.TestCase):
             "cu_require_manual_confirm", "run_cu_test_now", "run_cu_scan_now", "run_cu_dry_report_now",
             "run_cu_confirm_all_now", "run_cu_execute_now", "run_cu_pause_now", "run_cu_resume_now",
             "run_cu_recover_now", "run_cu_restore_now", "cu_restore_task_id",
-            "cu_exclude_dirs", "cu_dav_root_prefix", "cu_cd2_root_prefix", "cu_rename_subtitles",
+            "cu_exclude_dirs", "cu_dav_root_prefix", "cu_cd2_root_prefix", "cu_cd2_token_root",
+            "cu_rename_subtitles",
         ):
             self.assertIn(key, models)
         self.assertFalse(defaults["cu_enabled"])
         self.assertTrue(defaults["cu_dry_run"])
         self.assertEqual(defaults["cu_dav_root_prefix"], "/115open")
         self.assertEqual(defaults["cu_cd2_root_prefix"], "/115open")
+        self.assertEqual(defaults["cu_cd2_token_root"], "")
         self.assertTrue(defaults["cu_rename_subtitles"])
         # original defaults preserved
         self.assertTrue(defaults["organize_dry_run"])
@@ -247,6 +249,21 @@ class PluginIntegrationTests(unittest.TestCase):
         row = p._cu_store.list_tasks()[0]
         self.assertEqual(row["submitted_tid"], 123)
         self.assertEqual(row["expected_size"], 777)
+
+    def test_plugin_avdb_submit_relative_to_cd2_token_root(self):
+        self.dav.add_file(TARGET + "/ABC-811.mp4", 500 * MB)
+        avdb = MockAVdb({"ABC-811": [{"tid": 456, "size_bytes": 888}]})
+        cfg = self.cloud_config(
+            avdb_url="http://avdb.local", cu_submit_candidates=True,
+            cu_require_manual_confirm=True, cu_cd2_token_root="/115open/云下载",
+        )
+        p = self.build_plugin(cfg)
+        p._build_avdb = lambda: avdb  # type: ignore[method-assign]
+        res = p.run_cloud_upgrade_scan_task()
+        self.assertIsNotNone(res)
+        self.assertEqual(res["submitted_downloads"], 1)
+        self.assertEqual(avdb.submitted[0]["save_path"], "/云端洗版临时目录")
+        self.assertNotIn("/115open/115open", avdb.submitted[0]["save_path"])
 
     def test_dashboard_status_filter(self):
         self.dav.add_file(TARGET + "/ABC-123.mp4", 500 * MB)
